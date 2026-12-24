@@ -1,0 +1,69 @@
+#ifndef ANEMOKEY_SENSORS_H
+#define ANEMOKEY_SENSORS_H
+
+#include <stdint.h>
+
+typedef struct AnemokeySensors AnemokeySensors;
+
+typedef struct {
+    /* CPU */
+    double cpu_usage_pct;
+    double cpu_temp_c;
+    double cpu_peak_temp_c;
+    double cpu_power_w;
+
+    /* GPU */
+    double gpu_usage_pct;
+    double gpu_temp_c;
+    double gpu_peak_temp_c;
+    double gpu_power_w;
+    double gpu_sram_power_w; /* SMC PS2b (GPU SRAM / NAX fabric rail on M5 Max) */
+    int32_t gpu_cap_mw;
+    int32_t gpu_stock_mw;
+    int gpu_is_capped;
+
+    /* Memory & ANE */
+    double mem_used_gb;
+    double mem_total_gb;
+    double mem_bw_gbs;
+    double dram_power_w;
+    double ane_bw_gbs;
+
+    /* System Power & Thermals */
+    double total_power_w;
+    double soc_power_w;      /* SMC PHPC (instant SoC package power) */
+    double palm_temp_c;
+    double die_peak_temp_c;
+    int thermal_level; /* 0=Nominal, 1=Fair, 2=Serious, 3=Critical */
+
+    /* Fans */
+    unsigned fan_count;
+    double fan_rpm[2];
+    double fan_min_rpm;
+    double fan_max_rpm;
+    uint8_t fan_mode[2];
+} TelemetrySample;
+
+/* Create an unprivileged telemetry collector for M5 Max (SMC + AGX + IOReport + Mach). */
+AnemokeySensors *sensors_create(void);
+
+/* Create a lightweight SMC-only die temperature monitor for anemokeyd (fails if no sensors found). */
+AnemokeySensors *sensors_create_smc_only(void);
+
+void sensors_destroy(AnemokeySensors *s);
+
+/* Collect one live sample. Delta-based metrics (CPU%, GPU%, BW, CPU/GPU IOReport W)
+   measure the elapsed interval since the previous sensors_sample() call. */
+int sensors_sample(AnemokeySensors *s, TelemetrySample *out);
+
+/* Configure SMC die-temp/palm/fan read cadence (1 = every sample, 2 = every other sample).
+   Power keys, AGX, Mach, and IOReport continue sampling on every sensors_sample() call. */
+void sensors_set_temp_stride(AnemokeySensors *s, unsigned stride);
+
+/* Number of IOReport channels visited in the most recent sample/subscription. */
+unsigned sensors_ioreport_channel_count(const AnemokeySensors *s);
+
+/* Fast SMC-only peak CPU/GPU die temperature read (used by daemon thermal safety guard). */
+int sensors_read_die_peak_c(AnemokeySensors *s, double *peak_c_out);
+
+#endif

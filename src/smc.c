@@ -53,11 +53,15 @@ _Static_assert(offsetof(SmcKeyData, data32) == 44, "data32 offset");
 _Static_assert(offsetof(SmcKeyData, bytes) == 48, "bytes offset");
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "flt decode uses host little-endian");
 
-static uint32_t key_code(const char *name) {
-    return ((uint32_t)(uint8_t)name[0] << 24) |
+static int key_code(const char *name, uint32_t *out) {
+    if (name == NULL || strnlen(name, 4) != 4) {
+        return 0;
+    }
+    *out = ((uint32_t)(uint8_t)name[0] << 24) |
            ((uint32_t)(uint8_t)name[1] << 16) |
            ((uint32_t)(uint8_t)name[2] << 8) |
            (uint32_t)(uint8_t)name[3];
+    return 1;
 }
 
 static void type_name(uint32_t type, char out[5]) {
@@ -162,7 +166,10 @@ SmcValue smc_read(io_connect_t conn, const char *name) {
     SmcKeyData in;
     SmcKeyData out;
     memset(&in, 0, sizeof in);
-    in.key = key_code(name);
+    if (!key_code(name, &in.key)) {
+        value.kr = kIOReturnBadArgument;
+        return value;
+    }
     in.data8 = kSmcReadKeyInfo;
     value.kr = smc_call(conn, &in, &out);
     if (value.kr != KERN_SUCCESS) {
@@ -179,6 +186,54 @@ SmcValue smc_read(io_connect_t conn, const char *name) {
     return read_sized(conn, in.key, out.key_info.data_size, value.type, value.attr);
 }
 
+int smc_lookup_key(io_connect_t conn, const char *name, SmcKeySpec *out) {
+    if (conn == 0 || name == NULL || out == NULL) {
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+
+    SmcKeyData in;
+    SmcKeyData resp;
+    memset(&in, 0, sizeof in);
+    if (!key_code(name, &in.key)) {
+        return 0;
+    }
+    in.data8 = kSmcReadKeyInfo;
+    if (smc_call(conn, &in, &resp) != KERN_SUCCESS || resp.result != 0) {
+        return 0;
+    }
+    if (resp.key_info.data_size == 0 || resp.key_info.data_size > 32) {
+        return 0;
+    }
+    out->key = in.key;
+    out->size = resp.key_info.data_size;
+    type_name(resp.key_info.data_type, out->type);
+    out->attr = resp.key_info.data_attributes;
+    return 1;
+}
+
+SmcValue smc_read_spec(io_connect_t conn, const SmcKeySpec *spec) {
+    SmcValue value;
+    memset(&value, 0, sizeof value);
+    if (conn == 0 || spec == NULL || spec->key == 0 || spec->size == 0) {
+        value.kr = kIOReturnBadArgument;
+        return value;
+    }
+    return read_sized(conn, spec->key, spec->size, spec->type, spec->attr);
+}
+
+int smc_read_flt_spec(io_connect_t conn, const SmcKeySpec *spec, double *out) {
+    if (out == NULL || spec == NULL || spec->size < 4 || strcmp(spec->type, "flt ") != 0) {
+        return 0;
+    }
+    SmcValue v = smc_read_spec(conn, spec);
+    if (v.kr != KERN_SUCCESS || v.smc_result != 0 || v.size_rejected || v.size < 4) {
+        return 0;
+    }
+    *out = (double)smc_decode_flt(v.bytes);
+    return 1;
+}
+
 SmcValue smc_write(io_connect_t conn, const char *name, const uint8_t *bytes, uint32_t size) {
     SmcValue value;
     memset(&value, 0, sizeof value);
@@ -192,7 +247,10 @@ SmcValue smc_write(io_connect_t conn, const char *name, const uint8_t *bytes, ui
     SmcKeyData in;
     SmcKeyData out;
     memset(&in, 0, sizeof in);
-    in.key = key_code(name);
+    if (!key_code(name, &in.key)) {
+        value.kr = kIOReturnBadArgument;
+        return value;
+    }
     in.data8 = kSmcWriteBytes;
     in.key_info.data_size = size;
     memcpy(in.bytes, bytes, size);
@@ -226,7 +284,9 @@ int smc_enumerate(io_connect_t conn, uint32_t **keys_out, size_t *count_out, uin
             return 1;
         }
         if (out.result != 0) {
-            *end_result = out.result;
+            if (end_result != NULL) {
+                *end_result = out.result;
+            }
             break;
         }
         if (count == cap) {
@@ -248,7 +308,10 @@ int smc_enumerate(io_connect_t conn, uint32_t **keys_out, size_t *count_out, uin
 }
 
 int smc_index_has(const uint32_t *keys, size_t count, const char *name) {
-    uint32_t code = key_code(name);
+    uint32_t code = 0;
+    if (!key_code(name, &code)) {
+        return 0;
+    }
     for (size_t i = 0; i < count; i++) {
         if (keys[i] == code) {
             return 1;

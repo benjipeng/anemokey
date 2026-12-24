@@ -1,80 +1,48 @@
 # Anemokey
 
-Anemokey reads Apple SMC fan keys on M5 Macs.
+Native M5 Max (`Mac17,7`, macOS 27) thermal plateau controller and telemetry menu bar app.
 
-macOS has no public fan-speed API. On Apple silicon, `thermalmonitord` owns fan policy. Fan state lives in the System Management Controller, a key-value device that userspace reaches through IOKit. Anemokey is a small program written from scratch against that interface. It does not wrap another fan-control application, and it does not replace `thermalmonitord`.
+Combines three hardware interfaces without kernel extensions, without disabling SIP, and without requiring any permanent background daemon:
+- **Apple SMC (`AppleSMCKeysEndpoint`)**: fan control (`F0md`/`F1md`, `F0Tg`/`F1Tg`), die/palm temperatures (`Tp*`, `Tg*`, `Ts0P`/`Ts1P`), and total/SoC/GPU-SRAM/DRAM power (`PSTR`, `PHPC`, `PS2b`, `PZD1`).
+- **Apple GPU (`AGXAcceleratorG17X`)**: live `FilteredGPUPower`, `MaxGPUAbsolutePower`, and hard wattage plateau via `IORegistryEntrySetCFProperties` (`SetMaxGPUAbsolutePower` + `AbsoluteTarget`).
+- **IOReport (`libIOReport.dylib`) & Mach**: unprivileged CPU/GPU/ANE utilization, memory usage & AMCC bandwidth (`PMP0`), and CPU cluster power.
 
-## Initial support
+## Zero-Install Session Mode (Default)
 
-M5 only.
+`build/Anemokey.app` is self-contained and bundles its session helper (`Contents/MacOS/anemokeyd`):
+- Opening `Anemokey.app` prompts **once** via macOS native Touch ID (when `/etc/pam.d/sudo_local` enables `pam_tid.so`) or password fallback to launch a session-only helper with `--uid <uid> --watch-pid <app_pid>`.
+  To enable Touch ID for `sudo` (survives macOS updates):
+  ```bash
+  sed 's/^#auth/auth/' /etc/pam.d/sudo_local.template | sudo tee /etc/pam.d/sudo_local
+  ```
+- No `/Library/LaunchDaemons` plist, no `/etc/sudoers.d` rule, and no background process left behind after quitting.
+- While open, GPU presets (`7W`, `12W`, `25W`, `Auto`) and independent `Fan Override` sliders talk over `/var/run/dev.ac.anemokeyd/sock` (`<uid>:wheel 0600` + `getpeereid()` check) with zero further prompts. Changing GPU cap presets never modifies active fan settings.
+- **Automatic cleanup & safety**: on `Quit`, crash, or `SIGKILL`, both socket EOF and `kqueue(EVFILT_PROC, NOTE_EXIT)` immediately restore automatic fans (`F*md=0`) and uncapped GPU (`AbsoluteTarget=-1000`), delete the socket directory, and exit the helper. Pre-sleep restore (`IORegisterForSystemPower`) and a boost-only thermal guard (sustained `>= 100°C` for 6s raises manual fans to at least `6000 rpm`, clearing at `<= 90°C`, never slowing a higher manual RPM and never yielding down to slower macOS Auto) run throughout the session.
+- Canceling the launch prompt keeps `Anemokey.app` running in read-only telemetry mode with an `Unlock` button in the popover.
 
-The first machine is a MacBook Pro, model identifier Mac17,7, with an M5 Max, running macOS 27. Other generations are out of scope. M3 and M4 expose different mode keys, and this project does not paper over that.
+## Build & Run
 
-## First milestone
-
-Read the fan keys on this machine.
-
-- how many fans are present
-- actual speed
-- firmware minimum and maximum
-- the mode key, spelled the way this firmware spells it
-
-With no arguments the program only reads. `--rpm` holds every fan at one speed until the process leaves, then writes each mode key back to the value it had before the hold.
-
-## Interface
-
-On this machine the registry entry is `AppleSMCKeysEndpoint`, under `smc@8C600000`. Its user client is `AppleSMCClient`. `thermalmonitord` is already connected. The program calls `IOConnectCallStructMethod` selector 2 with an 80-byte structure. Reads use read-index, read-key-info, and read-bytes. `--rpm` also sends write-bytes, and only as root. Fan-key reads on this Mac succeeded as uid 501. An unprivileged mode write returns `kIOReturnNotPrivileged`.
-
-## Build
-
-```
+```bash
 make
-./build/anemokey
-sudo ./build/anemokey --rpm 4000
+open build/Anemokey.app
 ```
 
-`make` writes `build/anemokey`. The read command does not request root. `--rpm` runs in the foreground and applies the speed to every fan reported by `FNum`. The number has to sit inside each fan's firmware minimum and maximum. Ctrl-C sends `SIGINT`. The process then writes the saved mode byte back. `SIGTERM` and `SIGHUP` take the same path. `SIGKILL` does not.
+### CLI Tools
 
-## Observed on this Mac
-
-Read on 2026-09-25 from Mac17,7, macOS 27.0 (26A428), uid 501. The machine has one `AppleSMCKeysEndpoint`. The key index contains 3864 keys. The next index returns SMC status 184 (index out of range).
-
-`FNum` is `ui8 `, value 2.
-
-The mode key spelling is lowercase `F0md` and `F1md`, type `ui8 `, value 0. Uppercase `F0Md` and `F1Md` are absent. `Ftst` is absent. A key-info read of each absent name returns SMC status 132 (key not found).
-
-Actual, minimum, and maximum use type `flt `, little-endian IEEE-754. `F0Mn` bytes `00 d0 10 45` are 2317 rpm. The same bytes read as a big-endian float are not a fan speed. `F0Mx` and `F1Mx` bytes `00 90 f4 45` are 7826 rpm. Minimum and maximum stayed fixed across reads. Actual speed is live: fan 0 moved through 2316–2319 rpm in this session, and fan 1 through 2499–2503 rpm. One fan 0 reading was 1 rpm under the minimum key. The block below is the last run.
-
-Attribute bytes are printed as returned and are not interpreted.
-
-```
-model Mac17,7
-uid 501
-service AppleSMCKeysEndpoint
-service_count 1
-open ok
-keys 3864
-index_end smc_result 184 index out of range
-count FNum type "ui8 " size 1 attr 0x80 value 2 raw 02
-actual F0Ac type "flt " size 4 attr 0x84 value 2318.0 rpm raw 00e01045
-minimum F0Mn type "flt " size 4 attr 0x84 value 2317.0 rpm raw 00d01045
-maximum F0Mx type "flt " size 4 attr 0x85 value 7826.0 rpm raw 0090f445
-mode F0md type "ui8 " size 1 attr 0xd0 value 0 raw 00
-actual F1Ac type "flt " size 4 attr 0x84 value 2503.0 rpm raw 00701c45
-minimum F1Mn type "flt " size 4 attr 0x84 value 2317.0 rpm raw 00d01045
-maximum F1Mx type "flt " size 4 attr 0x85 value 7826.0 rpm raw 0090f445
-mode F1md type "ui8 " size 1 attr 0xd0 value 0 raw 00
-missing F0Md smc_result 132 key not found
-missing F1Md smc_result 132 key not found
-missing Ftst smc_result 132 key not found
+```bash
+./build/anemokey                                    # Unprivileged SMC + AGX probe
+./build/anemokey --json                             # Unprivileged live telemetry JSON snapshot
+sudo ./build/anemokey --gpu-watts 45                # Foreground GPU plateau hold (Ctrl-C restores)
+sudo ./build/anemokey --gpu-watts 45 --rpm 4000     # Foreground GPU + fan hold (Ctrl-C restores)
 ```
 
-## Write trial
+*(CLI `--rpm` / `--gpu-watts` holds refuse to run while `anemokeyd` holds `/var/run/dev.ac.anemokeyd/lock`, so they cannot clobber an active app session. Note that zero-install session mode elevates `Contents/MacOS/anemokeyd` inside the app bundle; keep `Anemokey.app` in a trusted directory or use optional LaunchDaemon mode if you require a root-owned helper path.)*
 
-On 2026-09-25 a program outside this repository tried fan 0 only. `F0Mn` was 2317 rpm and `F0Mx` was 7826 rpm. The planned target was 3200 rpm.
+### Optional Permanent LaunchDaemon Mode
 
-As uid 501, writing `1` to `F0md` returned `kIOReturnNotPrivileged` (`0xe00002c1`). The key stayed `0`, and `F0Tg` was not written.
+If you ever prefer zero auth prompts across restarts instead of one-time launch authentication:
 
-The same program then ran as root, after an administrator prompt. Before the write, `F0md` was 0, `F0Tg` was 2574 rpm, and `F0Ac` was 2577 rpm. Writing `F0md = 1` succeeded, then writing `F0Tg = 3200` succeeded. Over the next samples `F0Tg` stayed 3200 and `F0Ac` moved 2575, 2979, 3177, 3225, 3230, 3217, 3215, 3205. Fan 1 was not written; its actual speed stayed near 2780 rpm.
-
-The process wrote `F0md` back to 0 before exiting. A later unprivileged read showed `F0md` 0, `F0Tg` 2513 rpm, and `F0Ac` 2516 rpm. `F1md` was still 0. No `Ftst` write was sent.
+```bash
+sudo ./scripts/install-daemon.sh
+sudo ./scripts/uninstall-daemon.sh
+```

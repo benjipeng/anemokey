@@ -22,11 +22,21 @@ typedef struct {
     uint8_t bytes[32];
 } SmcValue;
 
+typedef struct {
+    uint32_t key;
+    uint32_t size;
+    char type[5];
+    uint8_t attr;
+} SmcKeySpec;
+
 int smc_open(io_connect_t *conn, int *service_count);
 void smc_close(io_connect_t conn);
 int smc_is_privilege_error(kern_return_t kr);
 
 SmcValue smc_read(io_connect_t conn, const char *name);
+int smc_lookup_key(io_connect_t conn, const char *name, SmcKeySpec *out);
+SmcValue smc_read_spec(io_connect_t conn, const SmcKeySpec *spec);
+int smc_read_flt_spec(io_connect_t conn, const SmcKeySpec *spec, double *out);
 SmcValue smc_write(io_connect_t conn, const char *name, const uint8_t *bytes, uint32_t size);
 int smc_enumerate(io_connect_t conn, uint32_t **keys_out, size_t *count_out, uint8_t *end_result);
 int smc_index_has(const uint32_t *keys, size_t count, const char *name);
