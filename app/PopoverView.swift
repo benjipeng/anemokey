@@ -328,6 +328,7 @@ struct PopoverView: View {
                 .help("Good to about 1 W. macOS lowers the clocks in Low Power Mode or when the GPU is busy, so the same work can draw far less.")
             row(Ink.gpu, "GPU", load: Format.percent(vs.gpuPct), temp: Format.degrees(vs.gpuTempC),
                 power: Format.watts(live ? vs.gpuPowerW : past?.gpuW), live: live)
+                .help("The GPU's own counter. Running models costs far more than this: feeding the GPU data lands in the last row. Use the total to judge a job.")
             row(Ink.memory, "Memory",
                 load: vs.memUsedGb.map { String(format: "%.0f of %.0f GB", $0, vs.memTotalGb) } ?? Format.missing, temp: nil,
                 power: Format.watts(live ? vs.dramPowerW : past?.memoryW), live: live)
@@ -349,7 +350,7 @@ struct PopoverView: View {
                 .help("Close to zero when idle, about 4 W at full speed.")
             row(Ink.rest, "Data movement, other", load: nil, temp: nil,
                 power: Format.wholeWatts((live ? vs.history.last : past)?.restW), live: live)
-                .help("The total minus the rows above. Under load, most of it is the chip moving data to and from memory. The rest is wireless and power conversion.")
+                .help("The total minus the rows above. It grows by up to about 8 W when the GPU works through data, most likely in caches and memory traffic. The rest is wireless and power conversion.")
         }
         .font(.system(size: 12))
         .monospacedDigit()
