@@ -1,6 +1,6 @@
-# Anemokey: fan control and power monitor for Apple silicon Macs
+# Anemokey: GPU power limit, fan control, and power monitor for Apple silicon Macs
 
-Anemokey is a native macOS menu bar app that shows where your Mac's power goes. It can also set the fan speed, limit how much power the GPU uses, and keep track of how much is written to the SSD. We built it because AI agents and local models can keep a Mac busy for hours, and we wanted to see what that does to its power, heat, and SSD.
+Anemokey is a native macOS menu bar app that shows where your Mac's power goes. It can also limit how much power the GPU uses, set the fan speed, and keep track of how much is written to the SSD. We built it because AI agents and local models can keep a Mac busy for hours, and we wanted to see what that does to its power, heat, and SSD.
 
 **We tested it in detail on an M5 Max MacBook Pro** (`Mac17,7`, macOS 27.3.1), and every number below was measured on that machine. We haven't tried it on other Apple silicon Macs. Apple changes the sensor names between chips, so some readings and controls may need code changes there.
 
