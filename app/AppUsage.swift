@@ -15,6 +15,24 @@ struct AppUse: Equatable, Sendable {
     var command: String?      // what was launched; filled in only for apps that are listed
 }
 
+/* How the app list is ordered. The default adds the CPU and GPU shares together. */
+enum AppSort: String, CaseIterable, Sendable {
+    case load, cpu, gpu, memory
+
+    func top(_ apps: [AppUse], _ count: Int) -> [AppUse] {
+        func value(_ a: AppUse) -> Double {
+            switch self {
+            case .load: return a.cpuPct + (a.gpuPct ?? 0)
+            case .cpu: return a.cpuPct
+            case .gpu: return a.gpuPct ?? 0
+            case .memory: return Double(a.memoryBytes)
+            }
+        }
+        /* Equal values fall back to the name, so idle rows keep a steady order. */
+        return Array(apps.sorted { (value($0), $1.name) > (value($1), $0.name) }.prefix(count))
+    }
+}
+
 /* Per-app usage between two samples, with an app's helper processes added together. Covers the
    user's own processes only: macOS does not let an unprivileged app read those of root. */
 final class AppUsageSampler {

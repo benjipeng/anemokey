@@ -324,7 +324,8 @@ struct PopoverView: View {
     @ObservedObject var model: MonitorModel
     var onOpenWindow: (() -> Void)?   // nil when this already is the window
     @State private var secondsAgo: Int?
-    @State private var heldApps: [AppUse]?
+    @State private var heldApps: AppsSnapshot?
+    @AppStorage("appSort") private var appSort = AppSort.load
     @State private var isOverApps = false
     @Environment(\.onGlass) private var onGlass
 
@@ -341,7 +342,7 @@ struct PopoverView: View {
                 table(vs)
             }
             Ink.hairline.frame(height: 1)
-            appList(vs.apps.busiest)
+            appList(vs.apps)
             Ink.hairline.frame(height: 1)
             SSDSection(ssd: vs.ssd, topWriter: vs.apps.topWriter)
             Ink.hairline.frame(height: 1)
@@ -446,13 +447,17 @@ struct PopoverView: View {
 
     /* Always the same number of rows, so the popover does not change height as the list fills in. The list holds
        still under the pointer, because a row that moves away cannot be selected and copied. */
-    private func appList(_ live: [AppUse]) -> some View {
-        let apps = heldApps ?? live
+    private func appList(_ live: AppsSnapshot) -> some View {
+        let apps = (heldApps ?? live).top[appSort] ?? []
         return VStack(spacing: 2) {
-            appColumns(cpu: "CPU", gpu: "GPU", memory: "Memory") {
-                Text("Busiest apps").font(.system(size: 12, weight: .medium)).foregroundStyle(.primary)
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text(appSort == .load ? "Busiest apps" : "Apps by \(appSort == .memory ? "memory" : appSort.rawValue.uppercased())")
+                    .font(.system(size: 12, weight: .medium))
+                Spacer(minLength: 6)
+                sortHeader("CPU", .cpu, width: 40)
+                sortHeader("GPU", .gpu, width: 38)
+                sortHeader("Memory", .memory, width: 52)
             }
-            .quiet()
             ForEach(apps, id: \.name) { appRow($0) }
             ForEach(min(apps.count, AppsSnapshot.rows)..<AppsSnapshot.rows, id: \.self) { i in
                 Text(apps.isEmpty && i == 0 ? "Measuring…" : " ")
@@ -464,11 +469,26 @@ struct PopoverView: View {
         .monospacedDigit()
         .onHover { over in
             isOverApps = over
-            heldApps = over && !live.isEmpty ? live : nil
+            heldApps = over && !live.top.isEmpty ? live : nil
         }
         .onChange(of: live) {   // the pointer was already here when the first list arrived
-            if isOverApps && heldApps == nil && !live.isEmpty { heldApps = live }
+            if isOverApps && heldApps == nil && !live.top.isEmpty { heldApps = live }
         }
+    }
+
+    /* Click a column to sort by it, and again to go back to CPU plus GPU. */
+    private func sortHeader(_ title: String, _ sort: AppSort, width: CGFloat) -> some View {
+        let active = appSort == sort
+        return Button { appSort = active ? .load : sort } label: {
+            Group {
+                if active { Text(title).fontWeight(.semibold).underline() } else { Text(title).quiet() }
+            }
+            .frame(width: width, alignment: .trailing)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(active ? "Sort by CPU plus GPU again." : "Sort by \(title).")
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private func appRow(_ app: AppUse) -> some View {

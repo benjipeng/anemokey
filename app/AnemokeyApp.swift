@@ -69,7 +69,7 @@ struct SSDSnapshot: Sendable, Equatable {
 
 struct AppsSnapshot: Sendable, Equatable {
     static let rows = 6
-    var busiest: [AppUse] = []   // empty until two samples exist
+    var top: [AppSort: [AppUse]] = [:]   // every order at once, so a click needs no new sample; empty until two exist
     var topWriter: AppUse?
 }
 
@@ -314,7 +314,15 @@ final class TelemetryEngine: @unchecked Sendable {
         guard popoverVisible else { return }
         defer { appsTick += 1 }
         guard appsTick % 2 == 0, let all = appSampler.sample() else { return }
-        apps.busiest = busiest(all, AppsSnapshot.rows).map { var app = $0; app.command = AppUsageSampler.command(of: app.pid); return app }
+        var commands: [pid_t: String?] = [:]
+        for sort in AppSort.allCases {
+            apps.top[sort] = sort.top(all, AppsSnapshot.rows).map { app in
+                var app = app
+                if commands[app.pid] == nil { commands[app.pid] = AppUsageSampler.command(of: app.pid) }
+                app.command = commands[app.pid] ?? nil
+                return app
+            }
+        }
         apps.topWriter = all.max { $0.writeRate < $1.writeRate }.flatMap { $0.writeRate >= 1e6 ? $0 : nil }
     }
 
@@ -335,7 +343,7 @@ final class TelemetryEngine: @unchecked Sendable {
 
         if gpuContextPending {
             gpuContextPending = false
-            let list = popoverVisible ? apps.busiest : busiest(appSampler.sample() ?? [], 3)
+            let list = popoverVisible ? apps.top[.load] ?? [] : AppSort.load.top(appSampler.sample() ?? [], 3)
             let top = list.prefix(3).map { "\($0.name):\(String(format: "%.1f", $0.cpuPct))%/\($0.gpuPct.map { String(format: "%.0f%%", $0) } ?? "na")" }.joined(separator: ",")
             let text = { (v: Double?) in v.map { String(format: "%.1f", $0) } ?? "na" }
             logger.log(.info, src: "app",
@@ -354,10 +362,6 @@ final class TelemetryEngine: @unchecked Sendable {
                 _ = appSampler.sample()
             }
         }
-    }
-
-    private func busiest(_ all: [AppUse], _ count: Int) -> [AppUse] {
-        Array(all.sorted { ($0.cpuPct + ($0.gpuPct ?? 0), $0.name) > ($1.cpuPct + ($1.gpuPct ?? 0), $1.name) }.prefix(count))
     }
 
     /* Every 2 s while the popover shows a live write speed, every 60 s otherwise. */

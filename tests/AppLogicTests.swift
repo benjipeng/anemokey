@@ -122,6 +122,13 @@ struct AppLogicTests {
         let args = [UInt8]([3, 0, 0, 0]) + Array("/bin/py\0\0\0py\0-m\0train\0SECRET=1\0".utf8)
         expect(AppUsageSampler.command(procargs: args[...]) == "py -m train", "a command line stops before the environment")
 
+        func use(_ name: String, _ cpu: Double, _ gpu: Double?, _ memory: UInt64) -> AppUse {
+            AppUse(name: name, pid: 1, start: 0, isApp: false, processCount: 1, cpuPct: cpu, gpuPct: gpu, memoryBytes: memory, writeRate: 0)
+        }
+        let apps = [use("b", 5, 0, 1), use("a", 5, nil, 3), use("c", 1, 90, 2)]
+        expect(AppSort.allCases.map { $0.top(apps, 3).map(\.name).joined() } == ["cab", "abc", "cab", "acb"],
+               "apps sort by each column, with equal ones by name")
+
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
         child.arguments = ["30"]
