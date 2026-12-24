@@ -40,7 +40,7 @@ Combines three hardware interfaces without kernel extensions, without disabling 
   sed 's/^#auth/auth/' /etc/pam.d/sudo_local.template | sudo tee /etc/pam.d/sudo_local
   ```
 - No `/Library/LaunchDaemons` plist, no `/etc/sudoers.d` rule, and no background process left behind after quitting.
-- While open, the GPU limit (`Auto`, `7 W`, `12 W`, `25 W`, `Custom`) and the independent `Fans` control (`Auto`, `Manual`) talk over `/var/run/dev.ac.anemokeyd/sock` (`<uid>:wheel 0600` + `getpeereid()` check) with zero further prompts. Changing GPU cap presets never modifies active fan settings.
+- While open, the GPU limit (`Auto`, `7 W`, `12 W`, `25 W`, `Custom`) and the independent `Fans` control (`Auto`, `Manual`) talk over `/var/run/dev.ac.anemokeyd/sock` (`<uid>:wheel 0600` + `getpeereid()` check) with zero further prompts. Changing GPU cap presets never modifies active fan settings. `Manual` starts from the last fan speed you set, or 4,000 rpm the first time.
 - **Automatic cleanup & safety**: on `Quit`, crash, or `SIGKILL`, both socket EOF and `kqueue(EVFILT_PROC, NOTE_EXIT)` immediately restore automatic fans (`F*md=0`) and uncapped GPU (`AbsoluteTarget=-1000`), delete the socket directory, and exit the helper. Pre-sleep restore (`IORegisterForSystemPower`) and a fan handover policy: when the hottest die sensor averages `>= 100°C` over about 10 s, the fans go to macOS. If macOS wants more than your speed it keeps them, and your speed returns as soon as it wants less, so Anemokey never picks a speed of its own. Both run throughout the session.
 - Canceling the launch prompt keeps `Anemokey.app` running in read-only telemetry mode with an `Unlock fan and GPU controls` button in the popover.
 

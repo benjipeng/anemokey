@@ -793,7 +793,9 @@ final class MonitorModel: ObservableObject {
     @Published var gpuSliderWatts: Double = 45
     @Published var gpuCustom: Bool = false   // the slider is open, even if it sits on a preset value
     @Published var fanHoldEnabled: Bool = false
-    @Published var fanSliderRpm: Double = 4000
+    /* Manual starts from the last speed that was set, also after a restart. */
+    private static let fanRpmKey = "manualFanRpm"
+    @Published var fanSliderRpm: Double = UserDefaults.standard.object(forKey: fanRpmKey) as? Double ?? 4000
 
     var isEditingGpuSlider: Bool = false
     var isEditingFanSlider: Bool = false
@@ -1257,7 +1259,8 @@ final class MonitorModel: ObservableObject {
     func commitControls() {
         guard let engine else { return }
         let gpuToken = gpuCapEnabled ? "\(Int(gpuSliderWatts.rounded()) * 1000)" : "auto"
-        let rpmToken = (fanHoldEnabled && hasValidFanRange) ? "\(roundedFanTargetRpm)" : "auto"
+        let rpm = (fanHoldEnabled && hasValidFanRange) ? roundedFanTargetRpm : nil
+        let rpmToken = rpm.map(String.init) ?? "auto"
         let cmd = "SET gpu=\(gpuToken) rpm=\(rpmToken)"
 
         pendingCommands += 1
@@ -1272,6 +1275,9 @@ final class MonitorModel: ObservableObject {
                 }
                 if let resp, resp.hasPrefix("OK") {
                     self.setIfChanged(\.statusNote, "")
+                    if let rpm, UserDefaults.standard.double(forKey: Self.fanRpmKey) != Double(rpm) {
+                        UserDefaults.standard.set(Double(rpm), forKey: Self.fanRpmKey)
+                    }
                 } else if let resp {
                     self.setIfChanged(\.statusNote, resp)
                 } else {
