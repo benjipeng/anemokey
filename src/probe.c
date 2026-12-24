@@ -329,6 +329,7 @@ int anemokey_probe_json(void) {
     json_num("ane_bw_gbs", t.ane_bw_gbs, 2);
     json_num("soc_w", t.soc_power_w, 2);
     json_num("screen_w", t.screen_power_w, 2);
+    json_num("ssd_w", t.ssd_power_w, 2);
     json_num("total_w", t.total_power_w, 2);
     json_num("palm_temp_c", t.palm_temp_c, 1);
     printf("\"thermal\":\"%s\",", th);

@@ -49,10 +49,11 @@ struct HistorySample: Sendable, Equatable {
     let gpuW: Double?
     let memoryW: Double?
     let screenW: Double?
+    let ssdW: Double?
 
-    /* What is left after the measured parts: moving data inside the chip, SSD, wireless, losses. */
+    /* What is left after the measured parts: moving data inside the chip, wireless, losses. */
     var restW: Double? {
-        totalW.map { max(0, $0 - (cpuW ?? 0) - (gpuW ?? 0) - (memoryW ?? 0) - (screenW ?? 0)) }
+        totalW.map { max(0, $0 - (cpuW ?? 0) - (gpuW ?? 0) - (memoryW ?? 0) - (screenW ?? 0) - (ssdW ?? 0)) }
     }
 }
 
@@ -88,6 +89,7 @@ struct SnapshotUpdate: Sendable {
     let memBwGbs: Double?
     let dramPowerW: Double?
     let screenPowerW: Double?
+    let ssdPowerW: Double?
     let totalPowerW: Double?
     let palmTempC: Double?
     let diePeakTempC: Double?
@@ -122,6 +124,7 @@ struct TelemetryViewState: Equatable {
     var memBwGbs: Double?
     var dramPowerW: Double?
     var screenPowerW: Double?
+    var ssdPowerW: Double?
 
     var totalPowerW: Double?
     var palmTempC: Double?
@@ -745,6 +748,7 @@ final class TelemetryEngine: @unchecked Sendable {
                 memBwGbs: measured(sample.mem_bw_gbs),
                 dramPowerW: measured(sample.dram_power_w),
                 screenPowerW: measured(sample.screen_power_w),
+                ssdPowerW: measured(sample.ssd_power_w),
                 totalPowerW: measured(sample.total_power_w),
                 palmTempC: measured(sample.palm_temp_c),
                 diePeakTempC: measured(sample.die_peak_temp_c),
@@ -1144,6 +1148,7 @@ final class MonitorModel: ObservableObject {
         next.memBwGbs = u.memBwGbs
         next.dramPowerW = u.dramPowerW
         next.screenPowerW = u.screenPowerW
+        next.ssdPowerW = u.ssdPowerW
         next.totalPowerW = u.totalPowerW
         next.palmTempC = u.palmTempC
         next.diePeakTempC = u.diePeakTempC
@@ -1156,7 +1161,7 @@ final class MonitorModel: ObservableObject {
         if !isDisplayAsleep {
             next.history.append(HistorySample(
                 totalW: u.totalPowerW, cpuW: u.cpuPowerW, gpuW: u.gpuPowerW, memoryW: u.dramPowerW,
-                screenW: u.screenPowerW))
+                screenW: u.screenPowerW, ssdW: u.ssdPowerW))
         }
         if next.history.count > Self.maxHistoryCount {
             next.history.removeFirst(next.history.count - Self.maxHistoryCount)

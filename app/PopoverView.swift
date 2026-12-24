@@ -3,7 +3,7 @@ import SwiftUI
 
 /* The popover answers one question first: where are the watts going? One stacked chart shows it
    over time, and the table under it is also the chart's legend, in the same top-to-bottom order.
-   Colours follow the app icon's blue, amber, and teal, plus pink for the screen. Colours used for
+   Colours follow the app icon's blue, amber, and teal, plus pink for the screen and violet for the SSD. Colours used for
    text are deeper. */
 enum Ink {
     static let cpu = adaptive(0x2388F2, 0x3F9BFF)
@@ -92,7 +92,7 @@ private struct PowerChart: View {
                 let x = CGFloat(first + i) * step
                 let faded = secondsAgo != nil && secondsAgo != history.count - 1 - i
                 var y = size.height
-                for (watts, color) in [(rest, Ink.rest), (s.screenW ?? 0, Ink.screen), (s.memoryW ?? 0, Ink.memory),
+                for (watts, color) in [(rest, Ink.rest), (s.ssdW ?? 0, Ink.ssd), (s.screenW ?? 0, Ink.screen), (s.memoryW ?? 0, Ink.memory),
                                        (s.gpuW ?? 0, Ink.gpu), (s.cpuW ?? 0, Ink.cpu)] {
                     let h = CGFloat(watts) * scale
                     guard h > 0.25 else { continue }
@@ -344,9 +344,12 @@ struct PopoverView: View {
             row(Ink.screen, "Screen", load: nil, temp: nil,
                 power: Format.watts(live ? vs.screenPowerW : past?.screenW), live: live)
                 .help("The backlight of the built-in display. It rises with brightness and with how much of the screen is light.")
-            row(Ink.rest, "Data movement, SSD, other", load: nil, temp: nil,
+            row(Ink.ssd, "SSD", load: nil, temp: nil,
+                power: Format.watts(live ? vs.ssdPowerW : past?.ssdW), live: live)
+                .help("Close to zero when idle, about 4 W at full speed.")
+            row(Ink.rest, "Data movement, other", load: nil, temp: nil,
                 power: Format.wholeWatts((live ? vs.history.last : past)?.restW), live: live)
-                .help("The total minus the rows above. Under load, most of it is the chip moving data to and from memory. The rest is the SSD, wireless, and power conversion.")
+                .help("The total minus the rows above. Under load, most of it is the chip moving data to and from memory. The rest is wireless and power conversion.")
         }
         .font(.system(size: 12))
         .monospacedDigit()

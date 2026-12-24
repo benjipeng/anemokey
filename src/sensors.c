@@ -80,6 +80,7 @@ struct AnemokeySensors {
     SmcKeySpec spec_ps2b;
     SmcKeySpec spec_pzd1;
     SmcKeySpec spec_pdbr;
+    SmcKeySpec spec_ssd[2];
     SmcKeySpec spec_ts0p;
     SmcKeySpec spec_ts1p;
     int has_pstr;
@@ -88,6 +89,7 @@ struct AnemokeySensors {
     int has_ps2b;
     int has_pzd1;
     int has_pdbr;
+    int has_ssd;
     int has_ts0p;
     int has_ts1p;
 
@@ -177,6 +179,8 @@ static void discover_smc_keys(AnemokeySensors *s) {
     s->has_ps2b = lookup_flt_spec(s, keys, count, "PS2b", &s->spec_ps2b);
     s->has_pzd1 = lookup_flt_spec(s, keys, count, "PZD1", &s->spec_pzd1);
     s->has_pdbr = lookup_flt_spec(s, keys, count, "PDBR", &s->spec_pdbr);
+    s->has_ssd = lookup_flt_spec(s, keys, count, "PHCR", &s->spec_ssd[0]) &&
+                 lookup_flt_spec(s, keys, count, "PH0R", &s->spec_ssd[1]);
     s->has_ts0p = lookup_flt_spec(s, keys, count, "Ts0P", &s->spec_ts0p);
     s->has_ts1p = lookup_flt_spec(s, keys, count, "Ts1P", &s->spec_ts1p);
 
@@ -626,7 +630,7 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
         .cpu_usage_pct = NAN, .cpu_temp_c = NAN, .cpu_peak_temp_c = NAN, .cpu_power_w = NAN,
         .gpu_usage_pct = NAN, .gpu_temp_c = NAN, .gpu_peak_temp_c = NAN, .gpu_power_w = NAN,
         .gpu_sram_power_w = NAN, .mem_used_gb = NAN, .mem_bw_gbs = NAN, .dram_power_w = NAN,
-        .ane_bw_gbs = NAN, .total_power_w = NAN, .soc_power_w = NAN, .screen_power_w = NAN, .palm_temp_c = NAN,
+        .ane_bw_gbs = NAN, .total_power_w = NAN, .soc_power_w = NAN, .screen_power_w = NAN, .ssd_power_w = NAN, .palm_temp_c = NAN,
         .die_peak_temp_c = NAN, .fan_rpm = {NAN, NAN},
     };
 
@@ -676,6 +680,11 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
         }
         if (s->has_pdbr && smc_read_flt_spec(s->smc_conn, &s->spec_pdbr, &p) && isfinite(p) && p >= 0.0) {
             out->screen_power_w = p;
+        }
+        double q = 0.0;
+        if (s->has_ssd && smc_read_flt_spec(s->smc_conn, &s->spec_ssd[0], &p) &&
+            smc_read_flt_spec(s->smc_conn, &s->spec_ssd[1], &q) && isfinite(p + q) && p >= 0.0 && q >= 0.0) {
+            out->ssd_power_w = p + q;
         }
 
         int read_slow = (s->temp_stride <= 1 || !s->has_cached_slow || (s->sample_tick % s->temp_stride) == 0);

@@ -34,6 +34,7 @@ typedef struct {
     /* System Power & Thermals */
     double total_power_w;
     double screen_power_w;   /* SMC PDBR: built-in display backlight, about 8% under its effect on total power */
+    double ssd_power_w;      /* SMC PHCR + PH0R: 0.1 W idle, about 4 W at 11 GB/s of reads */
     double soc_power_w;      /* SMC PHPC (instant SoC package power) */
     double palm_temp_c;
     double die_peak_temp_c;
