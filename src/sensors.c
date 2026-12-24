@@ -38,12 +38,25 @@ enum {
     kMaxTempKeys = 128
 };
 
+/* A die sensor outside this range is powered down or misreporting, so that reading is skipped. */
+static const double kDieTempMinC = 15.0;
+static const double kDieTempMaxC = 130.0;
+
+/* How often to look again for hardware that could not be opened or read at launch. */
+static const uint64_t kDiscoveryRetryNs = 30ull * 1000000000ull;
+
 /* Empirical PMP0 tick rate on Apple M5 Max (~4395.0 Hz measured over 1-2s windows). */
 static const double kPmpNominalHz = 4395.0;
 
 struct AnemokeySensors {
     io_connect_t smc_conn;
     io_service_t agx_svc;
+
+    /* Set when something that exists could not be read; retried every kDiscoveryRetryNs. */
+    int smc_only;
+    int smc_incomplete;
+    int smc_stale;
+    uint64_t last_discovery_ns;
 
     /* Cached Mach host port & page size (avoids per-sample mach_host_self() ref leak). */
     mach_port_t host_port;
@@ -130,12 +143,15 @@ static void cf_copy_cstr(CFStringRef s, char *buf, size_t n) {
     }
 }
 
-static int lookup_flt_spec(io_connect_t conn, const uint32_t *keys, size_t count,
+/* A key missing from the index does not exist on this Mac. A key that is listed but cannot be
+   looked up is a failure worth retrying. */
+static int lookup_flt_spec(AnemokeySensors *s, const uint32_t *keys, size_t count,
                            const char *name, SmcKeySpec *out) {
     if (!smc_index_has(keys, count, name)) {
         return 0;
     }
-    if (!smc_lookup_key(conn, name, out)) {
+    if (!smc_lookup_key(s->smc_conn, name, out)) {
+        s->smc_incomplete = 1;
         return 0;
     }
     return (out->size >= 4 && strcmp(out->type, "flt ") == 0) ? 1 : 0;
@@ -145,17 +161,21 @@ static void discover_smc_keys(AnemokeySensors *s) {
     uint32_t *keys = NULL;
     size_t count = 0;
     uint8_t end_res = 0;
+    s->smc_incomplete = 0;
+    s->cpu_temp_count = 0;
+    s->gpu_temp_count = 0;
     if (smc_enumerate(s->smc_conn, &keys, &count, &end_res) != 0) {
+        s->smc_incomplete = 1;
         return;
     }
 
-    s->has_pstr = lookup_flt_spec(s->smc_conn, keys, count, "PSTR", &s->spec_pstr);
-    s->has_pdtr = lookup_flt_spec(s->smc_conn, keys, count, "PDTR", &s->spec_pdtr);
-    s->has_phpc = lookup_flt_spec(s->smc_conn, keys, count, "PHPC", &s->spec_phpc);
-    s->has_ps2b = lookup_flt_spec(s->smc_conn, keys, count, "PS2b", &s->spec_ps2b);
-    s->has_pzd1 = lookup_flt_spec(s->smc_conn, keys, count, "PZD1", &s->spec_pzd1);
-    s->has_ts0p = lookup_flt_spec(s->smc_conn, keys, count, "Ts0P", &s->spec_ts0p);
-    s->has_ts1p = lookup_flt_spec(s->smc_conn, keys, count, "Ts1P", &s->spec_ts1p);
+    s->has_pstr = lookup_flt_spec(s, keys, count, "PSTR", &s->spec_pstr);
+    s->has_pdtr = lookup_flt_spec(s, keys, count, "PDTR", &s->spec_pdtr);
+    s->has_phpc = lookup_flt_spec(s, keys, count, "PHPC", &s->spec_phpc);
+    s->has_ps2b = lookup_flt_spec(s, keys, count, "PS2b", &s->spec_ps2b);
+    s->has_pzd1 = lookup_flt_spec(s, keys, count, "PZD1", &s->spec_pzd1);
+    s->has_ts0p = lookup_flt_spec(s, keys, count, "Ts0P", &s->spec_ts0p);
+    s->has_ts1p = lookup_flt_spec(s, keys, count, "Ts1P", &s->spec_ts1p);
 
     SmcValue fnum = smc_read(s->smc_conn, "FNum");
     if (fnum.kr == KERN_SUCCESS && fnum.smc_result == 0 && fnum.size >= 1) {
@@ -168,7 +188,7 @@ static void discover_smc_keys(AnemokeySensors *s) {
     int got_limits = 0;
     for (unsigned f = 0; f < s->fan_count; f++) {
         char ac_key[5] = {'F', (char)('0' + f), 'A', 'c', '\0'};
-        s->has_fan_ac[f] = lookup_flt_spec(s->smc_conn, keys, count, ac_key, &s->fan_ac_specs[f]);
+        s->has_fan_ac[f] = lookup_flt_spec(s, keys, count, ac_key, &s->fan_ac_specs[f]);
 
         for (size_t k = 0; k < 4; k++) {
             char cand[5] = {'F', (char)('0' + f), suffixes[k][0], suffixes[k][1], '\0'};
@@ -183,8 +203,8 @@ static void discover_smc_keys(AnemokeySensors *s) {
         char mx_key[5] = {'F', (char)('0' + f), 'M', 'x', '\0'};
         SmcKeySpec mn_spec, mx_spec;
         double fmin = 0.0, fmax = 0.0;
-        if (lookup_flt_spec(s->smc_conn, keys, count, mn_key, &mn_spec) &&
-            lookup_flt_spec(s->smc_conn, keys, count, mx_key, &mx_spec) &&
+        if (lookup_flt_spec(s, keys, count, mn_key, &mn_spec) &&
+            lookup_flt_spec(s, keys, count, mx_key, &mx_spec) &&
             smc_read_flt_spec(s->smc_conn, &mn_spec, &fmin) &&
             smc_read_flt_spec(s->smc_conn, &mx_spec, &fmax) &&
             fmax > fmin) {
@@ -198,7 +218,8 @@ static void discover_smc_keys(AnemokeySensors *s) {
         s->fan_max_rpm = common_max;
     }
 
-    /* Collect all plausible Tp* (CPU die) and Tg* (GPU die) sensors so peak tracking never misses hot spots. */
+    /* Keep every Tp* (CPU die) and Tg* (GPU die) key whatever it reads right now. Each sample is
+       range-checked instead, so a sensor that is asleep at launch joins in as soon as it wakes. */
     for (size_t i = 0; i < count; i++) {
         char name[5] = {
             (char)((keys[i] >> 24) & 0xff),
@@ -207,22 +228,13 @@ static void discover_smc_keys(AnemokeySensors *s) {
             (char)(keys[i] & 0xff),
             '\0'
         };
-        if (name[0] == 'T' && name[1] == 'p' && s->cpu_temp_count < kMaxTempKeys) {
-            SmcKeySpec spec;
-            double val = 0.0;
-            if (smc_lookup_key(s->smc_conn, name, &spec) &&
-                smc_read_flt_spec(s->smc_conn, &spec, &val) &&
-                isfinite(val) && val > 15.0 && val < 125.0) {
-                s->cpu_temp_specs[s->cpu_temp_count++] = spec;
-            }
-        } else if (name[0] == 'T' && name[1] == 'g' && s->gpu_temp_count < kMaxTempKeys) {
-            SmcKeySpec spec;
-            double val = 0.0;
-            if (smc_lookup_key(s->smc_conn, name, &spec) &&
-                smc_read_flt_spec(s->smc_conn, &spec, &val) &&
-                isfinite(val) && val > 15.0 && val < 125.0) {
-                s->gpu_temp_specs[s->gpu_temp_count++] = spec;
-            }
+        if (name[0] != 'T' || (name[1] != 'p' && name[1] != 'g')) {
+            continue;
+        }
+        SmcKeySpec *specs = (name[1] == 'p') ? s->cpu_temp_specs : s->gpu_temp_specs;
+        int *n = (name[1] == 'p') ? &s->cpu_temp_count : &s->gpu_temp_count;
+        if (*n < kMaxTempKeys && lookup_flt_spec(s, keys, count, name, &specs[*n])) {
+            (*n)++;
         }
     }
 
@@ -332,7 +344,7 @@ static void init_ioreport(AnemokeySensors *s) {
 
 static double sample_mach_cpu_pct(AnemokeySensors *s) {
     if (s->host_port == MACH_PORT_NULL) {
-        return 0.0;
+        return NAN;
     }
     natural_t ncpu = 0;
     processor_info_array_t info = NULL;
@@ -367,12 +379,12 @@ static double sample_mach_cpu_pct(AnemokeySensors *s) {
 
 static double sample_mem_used_gb(AnemokeySensors *s) {
     if (s->host_port == MACH_PORT_NULL || s->page_size == 0) {
-        return 0.0;
+        return NAN;
     }
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     if (host_statistics64(s->host_port, HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS) {
-        return 0.0;
+        return NAN;
     }
     uint64_t app_pages = vm.internal_page_count > vm.purgeable_count
         ? (vm.internal_page_count - vm.purgeable_count)
@@ -419,18 +431,92 @@ static double hist_weighted_sum(CFDictionaryRef item, int64_t *res_sum_out) {
     return acc;
 }
 
+static int read_die_temp(AnemokeySensors *s, const SmcKeySpec *spec, double *out) {
+    double v = 0.0;
+    if (!smc_read_flt_spec(s->smc_conn, spec, &v) || !isfinite(v) || v <= kDieTempMinC || v >= kDieTempMaxC) {
+        return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+/* Returns how many sensors answered; mean and peak are written only when at least one did. */
+static int read_die_group(AnemokeySensors *s, const SmcKeySpec *specs, int count, double *mean, double *peak) {
+    double sum = 0.0, hi = 0.0, v = 0.0;
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        if (read_die_temp(s, &specs[i], &v)) {
+            sum += v;
+            if (v > hi) hi = v;
+            n++;
+        }
+    }
+    if (n > 0) {
+        *mean = sum / n;
+        *peak = hi;
+    }
+    return n;
+}
+
+static void open_smc(AnemokeySensors *s) {
+    int sc = 0;
+    if (s->smc_conn == 0 && smc_open(&s->smc_conn, &sc) != KERN_SUCCESS) {
+        s->smc_conn = 0;
+    }
+    if (s->smc_conn != 0) {
+        discover_smc_keys(s);
+    }
+}
+
+static void open_gpu(AnemokeySensors *s) {
+    GpuSnapshot gs;
+    if (gpu_open(&s->agx_svc) == KERN_SUCCESS && gpu_read_snapshot(s->agx_svc, &gs) &&
+        gs.max_power_mw > kGpuMaxCapMw) {
+        s->gpu_stock_mw = gs.max_power_mw;
+    }
+}
+
+static void retry_discovery_if_needed(AnemokeySensors *s) {
+    int smc_bad = s->smc_conn == 0 || s->smc_incomplete || s->smc_stale;
+    int gpu_bad = !s->smc_only && s->agx_svc == 0;
+    int ior_bad = !s->smc_only && s->ior_sub == NULL;
+    if (!smc_bad && !gpu_bad && !ior_bad) {
+        return;
+    }
+    uint64_t t = now_ns();
+    if (t - s->last_discovery_ns < kDiscoveryRetryNs) {
+        return;
+    }
+    s->last_discovery_ns = t;
+
+    if (smc_bad) {
+        if (s->smc_stale && s->smc_conn != 0) {
+            smc_close(s->smc_conn);
+            s->smc_conn = 0;
+        }
+        s->smc_stale = 0;
+        AnemokeySensors before = *s;
+        open_smc(s);
+        /* Never trade a working key set for a worse one. */
+        if (s->smc_conn != 0 && s->smc_conn == before.smc_conn &&
+            s->cpu_temp_count + s->gpu_temp_count < before.cpu_temp_count + before.gpu_temp_count) {
+            *s = before;
+        }
+    }
+    if (gpu_bad) open_gpu(s);
+    if (ior_bad) init_ioreport(s);
+}
+
 AnemokeySensors *sensors_create_smc_only(void) {
     AnemokeySensors *s = calloc(1, sizeof *s);
     if (s == NULL) {
         return NULL;
     }
-    int sc = 0;
-    if (smc_open(&s->smc_conn, &sc) != KERN_SUCCESS || s->smc_conn == 0) {
-        free(s);
-        return NULL;
-    }
-    discover_smc_keys(s);
-    if (s->cpu_temp_count == 0 && s->gpu_temp_count == 0) {
+    s->smc_only = 1;
+    s->last_discovery_ns = now_ns();
+    open_smc(s);
+    double peak = 0.0;
+    if (!sensors_read_die_peak_c(s, &peak)) {
         smc_close(s->smc_conn);
         free(s);
         return NULL;
@@ -455,16 +541,14 @@ AnemokeySensors *sensors_create(void) {
         s->mem_total_gb = (double)mem_bytes / (1024.0 * 1024.0 * 1024.0);
     }
 
-    int sc = 0;
-    if (smc_open(&s->smc_conn, &sc) == KERN_SUCCESS) {
-        discover_smc_keys(s);
-    }
-    if (gpu_open(&s->agx_svc) == KERN_SUCCESS) {
-        GpuSnapshot gs;
-        if (gpu_read_snapshot(s->agx_svc, &gs) && gs.max_power_mw > kGpuMaxCapMw) {
-            s->gpu_stock_mw = gs.max_power_mw;
-        }
-    }
+    s->last_cpu_pct = NAN;
+    s->last_cpu_power_w = NAN;
+    s->last_mem_bw_gbs = NAN;
+    s->last_ane_bw_gbs = NAN;
+
+    s->last_discovery_ns = now_ns();
+    open_smc(s);
+    open_gpu(s);
     if (notify_register_check("com.apple.system.thermalpressurelevel", &s->thermal_token) == NOTIFY_STATUS_OK) {
         s->has_thermal_token = 1;
     }
@@ -506,36 +590,38 @@ unsigned sensors_ioreport_channel_count(const AnemokeySensors *s) {
 }
 
 int sensors_read_die_peak_c(AnemokeySensors *s, double *peak_c_out) {
-    if (s == NULL || s->smc_conn == 0 || peak_c_out == NULL) {
+    if (s == NULL || peak_c_out == NULL) {
         return 0;
     }
-    double peak = 0.0;
-    int got = 0;
-    for (int i = 0; i < s->cpu_temp_count; i++) {
-        double v = 0.0;
-        if (smc_read_flt_spec(s->smc_conn, &s->cpu_temp_specs[i], &v) && isfinite(v) && v > 15.0) {
-            if (v > peak) peak = v;
-            got = 1;
-        }
+    retry_discovery_if_needed(s);
+    if (s->smc_conn == 0) {
+        return 0;
     }
-    for (int i = 0; i < s->gpu_temp_count; i++) {
-        double v = 0.0;
-        if (smc_read_flt_spec(s->smc_conn, &s->gpu_temp_specs[i], &v) && isfinite(v) && v > 15.0) {
-            if (v > peak) peak = v;
-            got = 1;
-        }
+    double mean = 0.0, cpu_peak = 0.0, gpu_peak = 0.0;
+    int n = read_die_group(s, s->cpu_temp_specs, s->cpu_temp_count, &mean, &cpu_peak);
+    n += read_die_group(s, s->gpu_temp_specs, s->gpu_temp_count, &mean, &gpu_peak);
+    s->smc_stale = (n == 0);
+    if (n == 0) {
+        return 0;
     }
-    if (got) {
-        *peak_c_out = peak;
-    }
-    return got;
+    *peak_c_out = fmax(cpu_peak, gpu_peak);
+    return 1;
 }
 
 int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
     if (s == NULL || out == NULL) {
         return 0;
     }
-    memset(out, 0, sizeof *out);
+    retry_discovery_if_needed(s);
+
+    /* NAN means "not measured". Zero is a real reading and must never stand in for a failure. */
+    *out = (TelemetrySample){
+        .cpu_usage_pct = NAN, .cpu_temp_c = NAN, .cpu_peak_temp_c = NAN, .cpu_power_w = NAN,
+        .gpu_usage_pct = NAN, .gpu_temp_c = NAN, .gpu_peak_temp_c = NAN, .gpu_power_w = NAN,
+        .gpu_sram_power_w = NAN, .mem_used_gb = NAN, .mem_bw_gbs = NAN, .dram_power_w = NAN,
+        .ane_bw_gbs = NAN, .total_power_w = NAN, .soc_power_w = NAN, .palm_temp_c = NAN,
+        .die_peak_temp_c = NAN, .fan_rpm = {NAN, NAN},
+    };
 
     out->mem_total_gb = s->mem_total_gb;
     out->mem_used_gb = sample_mem_used_gb(s);
@@ -562,15 +648,18 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
         double pdtr = 0.0, pstr = 0.0;
         int got_pdtr = s->has_pdtr && smc_read_flt_spec(s->smc_conn, &s->spec_pdtr, &pdtr) && isfinite(pdtr) && pdtr > 0.0;
         int got_pstr = s->has_pstr && smc_read_flt_spec(s->smc_conn, &s->spec_pstr, &pstr) && isfinite(pstr) && pstr > 0.0;
-        if (got_pdtr && pdtr > 0.5 && pdtr >= out->soc_power_w * 0.8) {
-            out->total_power_w = pdtr;
+        double soc = isfinite(out->soc_power_w) ? out->soc_power_w : 0.0;
+        double total = 0.0;
+        if (got_pdtr && pdtr > 0.5 && pdtr >= soc * 0.8) {
+            total = pdtr;
         } else if (got_pstr) {
-            out->total_power_w = pstr;
+            total = pstr;
         } else if (got_pdtr) {
-            out->total_power_w = pdtr;
+            total = pdtr;
         }
-        if (out->soc_power_w > out->total_power_w) {
-            out->total_power_w = out->soc_power_w;
+        total = fmax(total, soc);
+        if (total > 0.0) {
+            out->total_power_w = total;
         }
         if (s->has_ps2b && smc_read_flt_spec(s->smc_conn, &s->spec_ps2b, &p) && isfinite(p) && p >= 0.0) {
             out->gpu_sram_power_w = p;
@@ -581,38 +670,12 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
 
         int read_slow = (s->temp_stride <= 1 || !s->has_cached_slow || (s->sample_tick % s->temp_stride) == 0);
         if (read_slow) {
-            double sum = 0.0, peak = 0.0;
-            int n = 0;
-            for (int i = 0; i < s->cpu_temp_count; i++) {
-                double v = 0.0;
-                if (smc_read_flt_spec(s->smc_conn, &s->cpu_temp_specs[i], &v) && isfinite(v) && v > 15.0) {
-                    sum += v;
-                    if (v > peak) peak = v;
-                    n++;
-                }
-            }
-            if (n > 0) {
-                out->cpu_temp_c = sum / n;
-                out->cpu_peak_temp_c = peak;
-            }
-
-            sum = 0.0;
-            peak = 0.0;
-            n = 0;
-            for (int i = 0; i < s->gpu_temp_count; i++) {
-                double v = 0.0;
-                if (smc_read_flt_spec(s->smc_conn, &s->gpu_temp_specs[i], &v) && isfinite(v) && v > 15.0) {
-                    sum += v;
-                    if (v > peak) peak = v;
-                    n++;
-                }
-            }
-            if (n > 0) {
-                out->gpu_temp_c = sum / n;
-                out->gpu_peak_temp_c = peak;
-            }
-            out->die_peak_temp_c = out->cpu_peak_temp_c > out->gpu_peak_temp_c
-                ? out->cpu_peak_temp_c : out->gpu_peak_temp_c;
+            int n = read_die_group(s, s->cpu_temp_specs, s->cpu_temp_count,
+                                   &out->cpu_temp_c, &out->cpu_peak_temp_c);
+            n += read_die_group(s, s->gpu_temp_specs, s->gpu_temp_count,
+                                &out->gpu_temp_c, &out->gpu_peak_temp_c);
+            s->smc_stale = (n == 0);
+            out->die_peak_temp_c = fmax(out->cpu_peak_temp_c, out->gpu_peak_temp_c); /* fmax ignores NAN */
 
             double ts0 = 0.0, ts1 = 0.0;
             int ts_n = 0;
@@ -675,14 +738,14 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
        Authoritative cap state comes from anemokeyd's lease; do not guess from dynamic CLPC ceilings. */
     GpuSnapshot gs;
     if (s->agx_svc != 0 && gpu_read_snapshot(s->agx_svc, &gs)) {
-        out->gpu_power_w = (double)gs.filtered_power_mw / 1000.0;
+        if (gs.filtered_power_mw >= 0) out->gpu_power_w = (double)gs.filtered_power_mw / 1000.0;
         out->gpu_cap_mw = gs.max_power_mw;
         if (gs.max_power_mw > kGpuMaxCapMw) {
             s->gpu_stock_mw = gs.max_power_mw;
         }
         out->gpu_stock_mw = s->gpu_stock_mw;
         out->gpu_is_capped = 0;
-        out->gpu_usage_pct = (double)gs.device_util_pct;
+        if (gs.device_util_pct >= 0) out->gpu_usage_pct = (double)gs.device_util_pct;
     }
 
     /* Time-windowed deltas (Mach CPU % + IOReport). Preserve baseline if dt < 50 ms. */
@@ -721,6 +784,7 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
                 __block double cpu_w_weighted = 0.0;
                 __block int64_t cpu_max_ticks = 0;
                 __block unsigned visited = 0;
+                __block int saw_amcc = 0, saw_ane = 0, saw_cpu = 0;
 
                 IOReportIterate(delta, ^int(CFDictionaryRef item) {
                     visited++;
@@ -759,15 +823,18 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
                         }
                     } else if (fmt == 2 && strcmp(grp, "PMP0") == 0) {
                         if (strcmp(subg, "DCS BW") == 0 && strcmp(chn, "AMCC RD+WR") == 0) {
+                            saw_amcc = 1;
                             amcc_bw_weighted = hist_weighted_sum(item, &amcc_ticks);
                         } else if (strcmp(subg, "DCS BW") == 0 &&
                                    (strcmp(chn, "ANE L0 RD+WR") == 0 || strcmp(chn, "ANE L1 RD+WR") == 0)) {
+                            saw_ane = 1;
                             ane_bw_weighted += hist_weighted_sum(item, NULL);
                         } else if (strcmp(subg, "Energy") == 0 &&
                                    (strcmp(chn, "MACC0") == 0 || strcmp(chn, "MACC0 SRAM") == 0 ||
                                     strcmp(chn, "MACC1") == 0 || strcmp(chn, "MACC1 SRAM") == 0 ||
                                     strcmp(chn, "PACC") == 0 || strcmp(chn, "PACC SRAM") == 0)) {
                             int64_t res = 0;
+                            saw_cpu = 1;
                             cpu_w_weighted += hist_weighted_sum(item, &res);
                             if (res > cpu_max_ticks) cpu_max_ticks = res;
                         }
@@ -794,9 +861,9 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
                     denom = wall_ticks;
                 }
                 if (denom > 0) {
-                    out->mem_bw_gbs = amcc_bw_weighted / (double)denom;
-                    out->ane_bw_gbs = ane_bw_weighted / (double)denom;
-                    out->cpu_power_w = cpu_w_weighted / (double)denom;
+                    if (saw_amcc) out->mem_bw_gbs = amcc_bw_weighted / (double)denom;
+                    if (saw_ane) out->ane_bw_gbs = ane_bw_weighted / (double)denom;
+                    if (saw_cpu) out->cpu_power_w = cpu_w_weighted / (double)denom;
                     s->last_mem_bw_gbs = out->mem_bw_gbs;
                     s->last_ane_bw_gbs = out->ane_bw_gbs;
                     s->last_cpu_power_w = out->cpu_power_w;

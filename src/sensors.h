@@ -5,12 +5,14 @@
 
 typedef struct AnemokeySensors AnemokeySensors;
 
+/* Any double that could not be measured is NAN. Check with isfinite() before formatting it.
+   fan_min_rpm and fan_max_rpm are 0 when the fan limits are unknown. */
 typedef struct {
     /* CPU */
     double cpu_usage_pct;
     double cpu_temp_c;
     double cpu_peak_temp_c;
-    double cpu_power_w;
+    double cpu_power_w; /* Estimate. Readings under the same load have varied several-fold. */
 
     /* GPU */
     double gpu_usage_pct;

@@ -11,10 +11,10 @@ struct GpuPreset: Identifiable, Equatable {
 }
 
 let kPresets: [GpuPreset] = [
-    GpuPreset(id: "7w", title: "7W", gpuWatts: 7),
-    GpuPreset(id: "12w", title: "12W", gpuWatts: 12),
-    GpuPreset(id: "25w", title: "25W", gpuWatts: 25),
     GpuPreset(id: "auto", title: "Auto", gpuWatts: nil),
+    GpuPreset(id: "7w", title: "7 W", gpuWatts: 7),
+    GpuPreset(id: "12w", title: "12 W", gpuWatts: 12),
+    GpuPreset(id: "25w", title: "25 W", gpuWatts: 25),
 ]
 
 struct DaemonStatus: Sendable {
@@ -28,86 +28,106 @@ struct DaemonStatus: Sendable {
     let logSeq: UInt64
 }
 
-struct MenuBarData: Sendable {
-    let totalW: Int
-    let cpuW: Int
-    let gpuW: Int
-    let cpuTempC: Int
-    let gpuTempC: Int
-    let diePeakC: Int
-    let state: Int         // 0=normal, 1=controlled, 2=thermal warning
+/* The C layer reports an unmeasured value as NAN. In Swift it is nil, so it can neither be drawn
+   as zero nor crash an Int conversion. */
+private func measured(_ v: Double) -> Double? { v.isFinite ? v : nil }
+private func measuredInt(_ v: Double) -> Int? { v.isFinite ? Int(v.rounded()) : nil }
+
+struct MenuBarData: Sendable, Equatable {
+    var totalW: Int?
+    var cpuPct: Double?
+    var gpuPct: Double?
+    var diePeakC: Int?
+    var state: Int = 0     // 0=normal, 1=controlled, 2=thermal warning
+    var ssdAlert: Bool = false
+    var lowPowerMode: Bool = false
 }
 
 struct HistorySample: Sendable, Equatable {
-    let cpuW: Double
-    let gpuW: Double
-    let dramW: Double
-    let sysW: Double
-    let totalW: Double
-    let diePeakC: Double
+    let totalW: Double?    // nil = not measured, drawn as a gap
+    let cpuW: Double?
+    let gpuW: Double?
+    let memoryW: Double?
+
+    /* What is left after the measured parts: display, SSD, wireless, and conversion losses. */
+    var restW: Double? {
+        totalW.map { max(0, $0 - (cpuW ?? 0) - (gpuW ?? 0) - (memoryW ?? 0)) }
+    }
+}
+
+struct SSDSnapshot: Sendable, Equatable {
+    var lifetimeBytes: UInt64?   // nil = the drive did not answer the latest read
+    var percentUsed: Int?
+    var tempC: Int?
+    var writeRate: Double?       // bytes per second since the previous read
+    var summary: SSDSummary?
+}
+
+struct AppsSnapshot: Sendable, Equatable {
+    var busiest: [AppUse] = []   // empty until two samples exist
+    var topWriter: AppUse?
+}
+
+private func swapUsedBytes() -> UInt64? {
+    var usage = xsw_usage()
+    var size = MemoryLayout<xsw_usage>.size
+    return sysctlbyname("vm.swapusage", &usage, &size, nil, 0) == 0 ? usage.xsu_used : nil
 }
 
 struct SnapshotUpdate: Sendable {
-    let cpuPct: Double
-    let cpuTempC: Double
-    let cpuPowerW: Double
-    let gpuPct: Double
-    let gpuTempC: Double
-    let gpuPowerW: Double
-    let gpuSramPowerW: Double
-    let gpuCapMw: Int32
-    let gpuTargetMw: Int32
-    let gpuIsCapped: Bool
-    let gpuCapOverridden: Bool
-    let memUsedGb: Double
+    let cpuPct: Double?
+    let cpuTempC: Double?
+    let cpuPowerW: Double?
+    let gpuPct: Double?
+    let gpuTempC: Double?
+    let gpuPowerW: Double?
+    let gpuOverLimitAverageW: Double?   // set only while the 10 s average really exceeds the limit
+    let memUsedGb: Double?
     let memTotalGb: Double
-    let memBwGbs: Double
-    let dramPowerW: Double
-    let aneBwGbs: Double
-    let socPowerW: Double
-    let totalPowerW: Double
-    let palmTempC: Double
-    let diePeakTempC: Double
+    let memBwGbs: Double?
+    let dramPowerW: Double?
+    let totalPowerW: Double?
+    let palmTempC: Double?
+    let diePeakTempC: Double?
     let thermalLevel: Int
-    let fan0Rpm: Double
-    let fan1Rpm: Double
+    let lowPowerMode: Bool
+    let fan0Rpm: Double?
+    let fan1Rpm: Double?
     let fanMinRpm: Double
     let fanMaxRpm: Double
     let fanManualActive: Bool
     let daemonConnected: Bool
     let daemonBusy: Bool
     let daemonStatus: DaemonStatus?
+    let ssd: SSDSnapshot
+    let apps: AppsSnapshot
+    let swapBytes: UInt64?
     let menuBar: MenuBarData
 }
 
 struct TelemetryViewState: Equatable {
-    var cpuPct: Double = 0
-    var cpuTempC: Double = 0
-    var cpuPowerW: Double = 0
+    var cpuPct: Double?
+    var cpuTempC: Double?
+    var cpuPowerW: Double?
 
-    var gpuPct: Double = 0
-    var gpuTempC: Double = 0
-    var gpuPowerW: Double = 0
-    var gpuSramPowerW: Double = 0
-    var gpuCapMw: Int32 = 0
-    var gpuTargetMw: Int32 = 0
-    var gpuIsCapped: Bool = false
-    var gpuCapOverridden: Bool = false
+    var gpuPct: Double?
+    var gpuTempC: Double?
+    var gpuPowerW: Double?
+    var gpuOverLimitAverageW: Double?
 
-    var memUsedGb: Double = 0
+    var memUsedGb: Double?
     var memTotalGb: Double = 128
-    var memBwGbs: Double = 0
-    var dramPowerW: Double = 0
-    var aneBwGbs: Double = 0
+    var memBwGbs: Double?
+    var dramPowerW: Double?
 
-    var socPowerW: Double = 0
-    var totalPowerW: Double = 0
-    var palmTempC: Double = 0
-    var diePeakTempC: Double = 0
+    var totalPowerW: Double?
+    var palmTempC: Double?
+    var diePeakTempC: Double?
     var thermalLevel: Int = 0
+    var lowPowerMode: Bool = false
 
-    var fan0Rpm: Double = 0
-    var fan1Rpm: Double = 0
+    var fan0Rpm: Double?
+    var fan1Rpm: Double?
     var fanMinRpm: Double = 0
     var fanMaxRpm: Double = 0
     var fanManualActive: Bool = false
@@ -115,6 +135,10 @@ struct TelemetryViewState: Equatable {
     var daemonConnected: Bool = false
     var daemonBusy: Bool = false
     var thermalOverride: Bool = false
+
+    var ssd = SSDSnapshot()
+    var apps = AppsSnapshot()
+    var swapBytes: UInt64?
 
     var history: [HistorySample] = []
 
@@ -150,6 +174,20 @@ final class TelemetryEngine: @unchecked Sendable {
     private var lastThermalLevel: Int = -1
     private var wasConnected: Bool = false
     private var wasBusy: Bool = false
+    private var ssdReader: OpaquePointer?
+    private var ssdNextPollNs: UInt64 = 0
+    private var ssd = SSDSnapshot()
+    private var ssdAlertLoggedDay: String?
+    private let ssdTracker = SSDTracker()
+    private var ssdLastRead: (bytes: UInt64, ns: UInt64)?
+    private let appSampler = AppUsageSampler()
+    private var apps = AppsSnapshot()
+    private var appsTick: Int = 0
+    private var gpuWatch = GpuLimitWatch()
+    private var gpuWasOverridden: Bool = false
+    private var gpuWasExceeded: Bool = false
+    private var gpuContextPending: Bool = false
+    private var gpuContextLastNs: UInt64 = 0
     private let onUpdate: @Sendable (SnapshotUpdate) -> Void
 
     init(logger: EventLogger, onUpdate: @escaping @Sendable (SnapshotUpdate) -> Void) {
@@ -166,6 +204,7 @@ final class TelemetryEngine: @unchecked Sendable {
             sensors_destroy(s)
             sensors = nil
         }
+        ssd_close(ssdReader)
     }
 
     func setPopoverVisible(_ visible: Bool) {
@@ -177,6 +216,12 @@ final class TelemetryEngine: @unchecked Sendable {
             }
             if visible {
                 self.statusPollTick = 0
+                self.ssdNextPollNs = 0
+                /* Take the first of the two samples now, so the list fills in on the next tick. */
+                self.appSampler.reset()
+                _ = self.appSampler.sample()
+                self.appsTick = 0
+                self.apps = AppsSnapshot()
             }
         }
     }
@@ -246,7 +291,106 @@ final class TelemetryEngine: @unchecked Sendable {
                     sensors_destroy(s)
                     sensors = nil
                 }
+                readSSD()
+                saveSSD()
+                ssd_close(ssdReader)
+                ssdReader = nil
             }
+        }
+    }
+
+    /* Only while someone is looking, and every other second so the order stays readable. */
+    private func sampleAppsIfVisible() {
+        guard popoverVisible else { return }
+        defer { appsTick += 1 }
+        guard appsTick % 2 == 0, let all = appSampler.sample() else { return }
+        apps.busiest = busiest(all, 4)
+        apps.topWriter = all.max { $0.writeRate < $1.writeRate }.flatMap { $0.writeRate >= 1e6 ? $0 : nil }
+    }
+
+    /* macOS sometimes moves the ceiling of a GPU limit, and what sets it off is unknown. Record what
+       the Mac was doing at that moment, at most once a minute. The app list needs two samples, so
+       the entry is written one tick after the event. */
+    private func watchGpuLimit(sample: TelemetrySample, status: DaemonStatus?, lowPowerMode: Bool) {
+        let target = status.flatMap { $0.gpuCapped ? Double($0.gpuTargetMw) / 1000 : nil }
+        gpuWatch.add(watts: measured(sample.gpu_power_w), targetW: target)
+        let overridden = target != nil && status?.gpuOverridden == true
+        let exceeded = gpuWatch.isExceeded
+        defer {
+            gpuWasOverridden = overridden
+            gpuWasExceeded = exceeded
+        }
+
+        if gpuContextPending {
+            gpuContextPending = false
+            let list = popoverVisible ? apps.busiest : busiest(appSampler.sample() ?? [], 3)
+            let top = list.prefix(3).map { "\($0.name):\(String(format: "%.1f", $0.cpuPct))%" }.joined(separator: ",")
+            let text = { (v: Double?) in v.map { String(format: "%.1f", $0) } ?? "na" }
+            logger.log(.info, src: "app",
+                       "gpu_limit_context target_w=\(text(target)) ceiling_w=\(text(Double(sample.gpu_cap_mw) / 1000)) "
+                       + "avg10s_w=\(text(gpuWatch.average)) now_w=\(text(measured(sample.gpu_power_w))) exceeded=\(exceeded ? 1 : 0) "
+                       + "gpu_pct=\(text(measured(sample.gpu_usage_pct))) peak_c=\(text(measured(sample.die_peak_temp_c))) "
+                       + "thermal=\(sample.thermal_level) low_power=\(lowPowerMode ? 1 : 0) top_cpu=\(top.isEmpty ? "na" : top)")
+        }
+        let now = EventLogger.nowMonotonicNs()
+        if (overridden && !gpuWasOverridden) || (exceeded && !gpuWasExceeded),
+           gpuContextLastNs == 0 || now - gpuContextLastNs >= 60_000_000_000 {
+            gpuContextLastNs = now
+            gpuContextPending = true
+            if !popoverVisible {
+                appSampler.reset()
+                _ = appSampler.sample()
+            }
+        }
+    }
+
+    private func busiest(_ all: [AppUse], _ count: Int) -> [AppUse] {
+        Array(all.sorted { ($0.cpuPct, $0.name) > ($1.cpuPct, $1.name) }.prefix(count))
+    }
+
+    /* Every 2 s while the popover shows a live write speed, every 60 s otherwise. */
+    private func pollSSDIfDue() {
+        let now = EventLogger.nowMonotonicNs()
+        guard now >= ssdNextPollNs else { return }
+        ssdNextPollNs = now + (popoverVisible ? 2 : 60) * 1_000_000_000
+        readSSD()
+    }
+
+    private func readSSD() {
+        if ssdReader == nil {
+            ssdReader = ssd_open()
+        }
+        var health = SsdHealth()
+        guard ssd_read(ssdReader, &health) != 0 else {
+            /* Reopen on the next poll. The tracker keeps its last good value and catches up then. */
+            ssd_close(ssdReader)
+            ssdReader = nil
+            ssdLastRead = nil
+            ssd = SSDSnapshot(summary: ssd.summary)
+            return
+        }
+        let now = EventLogger.nowMonotonicNs()
+        var rate: Double?
+        if let last = ssdLastRead, health.bytes_written >= last.bytes, now > last.ns {
+            rate = Double(health.bytes_written - last.bytes) / (Double(now - last.ns) / 1e9)
+        }
+        ssdLastRead = (health.bytes_written, now)
+        ssdTracker.record(lifetimeBytes: health.bytes_written)
+        ssd = SSDSnapshot(lifetimeBytes: health.bytes_written,
+                          percentUsed: Int(health.percent_used),
+                          tempC: Int(health.temp_c),
+                          writeRate: rate,
+                          summary: ssdTracker.summary)
+        if let sum = ssd.summary, sum.isOverAlert, ssdAlertLoggedDay != sum.day {
+            ssdAlertLoggedDay = sum.day
+            logger.log(.warn, src: "app",
+                       "ssd_write_alert today_gb=\(sum.todayBytes / 1_000_000_000) limit_gb=\(sum.alertBytes / 1_000_000_000)")
+        }
+    }
+
+    private func saveSSD() {
+        if !ssdTracker.save() {
+            logger.log(.warn, src: "app", "ssd_history_save_fail")
         }
     }
 
@@ -525,6 +669,8 @@ final class TelemetryEngine: @unchecked Sendable {
                 )
             }
             lastThermalLevel = curThermal
+            pollSSDIfDue()
+            sampleAppsIfVisible()
 
             reconnectCounter += 1
             let retryInterval = daemonBusy ? 6 : 3
@@ -547,60 +693,51 @@ final class TelemetryEngine: @unchecked Sendable {
             let connected = (sockFd >= 0 && dStatus != nil)
             let overrideFlag = dStatus?.thermalOverride ?? false
 
-            /* Authoritative GPU cap state comes from anemokeyd's active lease; live AGX
-               MaxGPUAbsolutePower is shown separately so CLPC overrides are reported honestly. */
+            /* Whether a limit is set comes from anemokeyd's lease; whether it holds, from GpuLimitWatch. */
             let gpuCapped = dStatus?.gpuCapped ?? false
-            let gpuTargetMw = dStatus?.gpuTargetMw ?? 0
-            let gpuOverridden = dStatus?.gpuOverridden ?? false
-            let effectiveCapMw = sample.gpu_cap_mw
             let fanManual = (sample.fan_mode.0 != 0 || sample.fan_mode.1 != 0)
 
-            let dieC = Int(sample.die_peak_temp_c.rounded())
-            let totW = Int(sample.total_power_w.rounded())
-            let cpuW = Int(sample.cpu_power_w.rounded())
-            let gpuW = Int(sample.gpu_power_w.rounded())
             let barState = overrideFlag ? 2 : ((gpuCapped || fanManual) ? 1 : 0)
-
+            let lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+            watchGpuLimit(sample: sample, status: dStatus, lowPowerMode: lowPowerMode)
             let menuBar = MenuBarData(
-                totalW: totW,
-                cpuW: cpuW,
-                gpuW: gpuW,
-                cpuTempC: Int(sample.cpu_temp_c.rounded()),
-                gpuTempC: Int(sample.gpu_temp_c.rounded()),
-                diePeakC: dieC,
-                state: barState
+                totalW: measuredInt(sample.total_power_w),
+                cpuPct: measured(sample.cpu_usage_pct),
+                gpuPct: measured(sample.gpu_usage_pct),
+                diePeakC: measuredInt(sample.die_peak_temp_c),
+                state: barState,
+                lowPowerMode: lowPowerMode
             )
+            let gpuW = measured(sample.gpu_power_w).map { $0 + (measured(sample.gpu_sram_power_w) ?? 0) }
 
             let update = SnapshotUpdate(
-                cpuPct: sample.cpu_usage_pct,
-                cpuTempC: sample.cpu_temp_c,
-                cpuPowerW: sample.cpu_power_w,
-                gpuPct: sample.gpu_usage_pct,
-                gpuTempC: sample.gpu_temp_c,
-                gpuPowerW: sample.gpu_power_w,
-                gpuSramPowerW: sample.gpu_sram_power_w,
-                gpuCapMw: effectiveCapMw,
-                gpuTargetMw: gpuTargetMw,
-                gpuIsCapped: gpuCapped,
-                gpuCapOverridden: gpuOverridden,
-                memUsedGb: sample.mem_used_gb,
+                cpuPct: measured(sample.cpu_usage_pct),
+                cpuTempC: measured(sample.cpu_temp_c),
+                cpuPowerW: measured(sample.cpu_power_w),
+                gpuPct: measured(sample.gpu_usage_pct),
+                gpuTempC: measured(sample.gpu_temp_c),
+                gpuPowerW: gpuW,
+                gpuOverLimitAverageW: gpuWatch.isExceeded ? gpuWatch.average : nil,
+                memUsedGb: measured(sample.mem_used_gb),
                 memTotalGb: sample.mem_total_gb > 0 ? sample.mem_total_gb : 128.0,
-                memBwGbs: sample.mem_bw_gbs,
-                dramPowerW: sample.dram_power_w,
-                aneBwGbs: sample.ane_bw_gbs,
-                socPowerW: sample.soc_power_w,
-                totalPowerW: sample.total_power_w,
-                palmTempC: sample.palm_temp_c,
-                diePeakTempC: sample.die_peak_temp_c,
+                memBwGbs: measured(sample.mem_bw_gbs),
+                dramPowerW: measured(sample.dram_power_w),
+                totalPowerW: measured(sample.total_power_w),
+                palmTempC: measured(sample.palm_temp_c),
+                diePeakTempC: measured(sample.die_peak_temp_c),
                 thermalLevel: curThermal,
-                fan0Rpm: sample.fan_rpm.0,
-                fan1Rpm: sample.fan_rpm.1,
+                lowPowerMode: lowPowerMode,
+                fan0Rpm: measured(sample.fan_rpm.0),
+                fan1Rpm: measured(sample.fan_rpm.1),
                 fanMinRpm: sample.fan_min_rpm,
                 fanMaxRpm: sample.fan_max_rpm,
                 fanManualActive: fanManual,
                 daemonConnected: connected,
                 daemonBusy: daemonBusy,
                 daemonStatus: dStatus,
+                ssd: ssd,
+                apps: apps,
+                swapBytes: swapUsedBytes(),
                 menuBar: menuBar
             )
             onUpdate(update)
@@ -621,6 +758,7 @@ final class MonitorModel: ObservableObject {
     @Published var statusNote: String = ""
     @Published var gpuCapEnabled: Bool = false
     @Published var gpuSliderWatts: Double = 45
+    @Published var gpuCustom: Bool = false   // the slider is open, even if it sits on a preset value
     @Published var fanHoldEnabled: Bool = false
     @Published var fanSliderRpm: Double = 4000
 
@@ -636,6 +774,7 @@ final class MonitorModel: ObservableObject {
     private var pendingAuthProc: Process?
     private var syncedFromDaemonOnce: Bool = false
     private var pendingCommands: Int = 0
+    private var ssdAlertSeenDay: String?
 
     var hasValidFanRange: Bool {
         latestViewState.hasValidFanRange
@@ -649,15 +788,28 @@ final class MonitorModel: ObservableObject {
         return min(max(snapped, lo), hi)
     }
 
-    var activePresetId: String? {
-        for p in kPresets {
-            let gpuMatch = (p.gpuWatts == nil && !gpuCapEnabled) ||
-                           (p.gpuWatts != nil && gpuCapEnabled && Int(gpuSliderWatts.rounded()) == p.gpuWatts!)
-            if gpuMatch {
-                return p.id
-            }
+    static let customGpuChoice = "custom"
+
+    /* One choice replaces the old toggle, preset, and slider trio. */
+    var gpuChoice: String {
+        guard gpuCapEnabled else { return "auto" }
+        if gpuCustom { return Self.customGpuChoice }
+        return kPresets.first { $0.gpuWatts == Int(gpuSliderWatts.rounded()) }?.id ?? Self.customGpuChoice
+    }
+
+    func chooseGpu(_ id: String) {
+        gpuCustom = (id == Self.customGpuChoice)
+        if gpuCustom {
+            setIfChanged(\.gpuCapEnabled, true)
+            commitControls()
+        } else if let preset = kPresets.first(where: { $0.id == id }) {
+            applyPreset(preset)
         }
-        return nil
+    }
+
+    func chooseFanManual(_ manual: Bool) {
+        setIfChanged(\.fanHoldEnabled, manual)
+        commitControls()
     }
 
     private var bundledHelperPath: String? {
@@ -686,6 +838,14 @@ final class MonitorModel: ObservableObject {
         engine?.setPopoverVisible(visible)
         if visible {
             viewState = latestViewState
+            acknowledgeSSDAlertIfVisible()
+        }
+    }
+
+    /* Opening the popover shows the details, so the menu bar stops flagging that day. */
+    private func acknowledgeSSDAlertIfVisible() {
+        if isPopoverVisible, let sum = latestViewState.ssd.summary, sum.isOverAlert {
+            ssdAlertSeenDay = sum.day
         }
     }
 
@@ -923,9 +1083,6 @@ final class MonitorModel: ObservableObject {
 
     private func reconcileControls(from st: DaemonStatus) {
         latestViewState.thermalOverride = st.thermalOverride
-        latestViewState.gpuIsCapped = st.gpuCapped
-        latestViewState.gpuTargetMw = st.gpuTargetMw
-        latestViewState.gpuCapOverridden = st.gpuOverridden
         if !isEditingGpuSlider {
             setIfChanged(\.gpuCapEnabled, st.gpuCapped)
             if st.gpuCapped && st.gpuTargetMw > 0 {
@@ -950,32 +1107,22 @@ final class MonitorModel: ObservableObject {
         next.gpuPct = u.gpuPct
         next.gpuTempC = u.gpuTempC
         next.gpuPowerW = u.gpuPowerW
-        next.gpuSramPowerW = u.gpuSramPowerW
-        next.gpuCapMw = u.gpuCapMw
-        next.gpuTargetMw = u.gpuTargetMw
-        next.gpuIsCapped = u.gpuIsCapped
-        next.gpuCapOverridden = u.gpuCapOverridden
+        next.gpuOverLimitAverageW = u.gpuOverLimitAverageW
         next.memUsedGb = u.memUsedGb
         next.memTotalGb = u.memTotalGb
         next.memBwGbs = u.memBwGbs
         next.dramPowerW = u.dramPowerW
-        next.aneBwGbs = u.aneBwGbs
-        next.socPowerW = u.socPowerW
         next.totalPowerW = u.totalPowerW
         next.palmTempC = u.palmTempC
         next.diePeakTempC = u.diePeakTempC
         next.thermalLevel = u.thermalLevel
+        next.lowPowerMode = u.lowPowerMode
 
-        let gpuTotW = u.gpuPowerW + u.gpuSramPowerW
-        let sysW = max(0.0, u.totalPowerW - u.cpuPowerW - gpuTotW - u.dramPowerW)
+        next.ssd = u.ssd
+        next.apps = u.apps
+        next.swapBytes = u.swapBytes
         next.history.append(HistorySample(
-            cpuW: max(0.0, u.cpuPowerW),
-            gpuW: max(0.0, gpuTotW),
-            dramW: max(0.0, u.dramPowerW),
-            sysW: sysW,
-            totalW: max(0.0, u.totalPowerW),
-            diePeakC: u.diePeakTempC
-        ))
+            totalW: u.totalPowerW, cpuW: u.cpuPowerW, gpuW: u.gpuPowerW, memoryW: u.dramPowerW))
         if next.history.count > Self.maxHistoryCount {
             next.history.removeFirst(next.history.count - Self.maxHistoryCount)
         }
@@ -1019,7 +1166,10 @@ final class MonitorModel: ObservableObject {
         }
 
         publishViewStateIfVisible()
-        onStatusBarUpdate?(u.menuBar)
+        acknowledgeSSDAlertIfVisible()
+        var bar = u.menuBar
+        bar.ssdAlert = u.ssd.summary.map { $0.isOverAlert && $0.day != ssdAlertSeenDay } ?? false
+        onStatusBarUpdate?(bar)
     }
 
     func applyPreset(_ preset: GpuPreset) {
@@ -1036,6 +1186,7 @@ final class MonitorModel: ObservableObject {
         guard let engine else { return }
         setIfChanged(\.gpuCapEnabled, false)
         setIfChanged(\.fanHoldEnabled, false)
+        gpuCustom = false
         pendingCommands += 1
         engine.sendControl("RESET") { [weak self] resp, st, connected, busy in
             DispatchQueue.main.async {
@@ -1085,571 +1236,112 @@ final class MonitorModel: ObservableObject {
     }
 }
 
-private func nicePowerCeiling(_ peak: Double, floor minVal: Double, step: Double) -> Double {
-    let target = max(minVal, peak * 1.12)
-    return ceil(target / step) * step
+struct LoadSample: Equatable {
+    let cpu: Double?   // percent; nil = not measured, drawn as a break
+    let gpu: Double?
 }
-
-struct MiniHistogramView: View {
-    let values: [Double]
-    let minVal: Double
-    let maxVal: Double
-    let tint: Color
-    var refValue: Double? = nil
-    var refColor: Color = .accentColor
-    let slots: Int = 60
-
-    var body: some View {
-        Canvas { ctx, size in
-            let w = size.width
-            let h = size.height
-            let span = max(maxVal - minVal, 1e-6)
-
-            /* Subtle recessed well */
-            let bg = Path(roundedRect: CGRect(x: 0, y: 0, width: w, height: h), cornerRadius: 4)
-            ctx.fill(bg, with: .color(Color.primary.opacity(0.045)))
-
-            /* Optional horizontal reference cap/threshold line */
-            if let ref = refValue, ref >= minVal && ref <= maxVal {
-                let frac = (ref - minVal) / span
-                let y = h - max(1.0, min(h - 1.0, CGFloat(frac) * (h - 3.0) + 1.5))
-                var line = Path()
-                line.move(to: CGPoint(x: 2, y: y))
-                line.addLine(to: CGPoint(x: w - 2, y: y))
-                ctx.stroke(
-                    line,
-                    with: .color(refColor.opacity(0.55)),
-                    style: StrokeStyle(lineWidth: 0.9, dash: [3, 2])
-                )
-            }
-
-            let slice = values.suffix(slots)
-            guard !slice.isEmpty else { return }
-            let padX: CGFloat = 2.0
-            let innerW = max(1.0, w - padX * 2.0)
-            let stepX = innerW / CGFloat(slots)
-            let barW = max(1.2, stepX - 0.8)
-            let startSlot = slots - slice.count
-
-            for (idx, val) in slice.enumerated() {
-                let norm = min(max((val - minVal) / span, 0.0), 1.0)
-                let barH = max(1.5, CGFloat(norm) * (h - 3.0))
-                let x = padX + CGFloat(startSlot + idx) * stepX
-                let y = h - 1.5 - barH
-                let isLatest = (idx == slice.count - 1)
-                let rect = CGRect(x: x, y: y, width: barW, height: barH)
-                ctx.fill(
-                    Path(roundedRect: rect, cornerRadius: 0.8),
-                    with: .color(tint.opacity(isLatest ? 1.0 : 0.72))
-                )
-            }
-        }
-        .frame(height: 22)
-    }
-}
-
-struct PowerHistoryCard: View {
-    let history: [HistorySample]
-    let totalW: Double
-    let cpuW: Double
-    let gpuW: Double
-    let dramW: Double
-    let sysW: Double
-    let gpuCapW: Double?
-    private let slots = MonitorModel.maxHistoryCount
-
-    var body: some View {
-        let peakTotal = history.map(\.totalW).max() ?? totalW
-        let ceilW = nicePowerCeiling(max(peakTotal, totalW), floor: 50.0, step: 25.0)
-
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(String(format: "Total %.1f W", totalW))
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                if history.count >= 2 {
-                    Text(String(format: "max %.0fW", peakTotal))
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 4)
-                HStack(spacing: 5) {
-                    HStack(spacing: 1) {
-                        Text("C").foregroundStyle(.green)
-                        Text(String(format: "%.0f", cpuW)).foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 1) {
-                        Text("G").foregroundStyle(.purple)
-                        Text(String(format: "%.0f", gpuW)).foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 1) {
-                        Text("D").foregroundStyle(.blue)
-                        Text(String(format: "%.0f", dramW)).foregroundStyle(.secondary)
-                    }
-                    Text(String(format: "Sys %.0f", sysW)).foregroundStyle(.secondary)
-                }
-                .font(.system(size: 9.5, design: .monospaced))
-                .lineLimit(1)
-            }
-
-            ZStack(alignment: .topTrailing) {
-                Canvas { ctx, size in
-                    let w = size.width
-                    let h = size.height
-                    let padX: CGFloat = 2.0
-                    let innerW = max(1.0, w - padX * 2.0)
-                    let innerH = h - 3.0
-
-                    let bg = Path(roundedRect: CGRect(x: 0, y: 0, width: w, height: h), cornerRadius: 5)
-                    ctx.fill(bg, with: .color(Color.primary.opacity(0.045)))
-
-                    /* Faint 50% gridline */
-                    let midY = h - 1.5 - innerH * 0.5
-                    var grid = Path()
-                    grid.move(to: CGPoint(x: 2, y: midY))
-                    grid.addLine(to: CGPoint(x: w - 2, y: midY))
-                    ctx.stroke(grid, with: .color(Color.primary.opacity(0.08)), style: StrokeStyle(lineWidth: 0.6, dash: [2, 3]))
-
-                    /* Optional GPU cap reference line */
-                    if let cap = gpuCapW, cap > 0 && cap <= ceilW {
-                        let y = h - 1.5 - CGFloat(cap / ceilW) * innerH
-                        var capLine = Path()
-                        capLine.move(to: CGPoint(x: 2, y: y))
-                        capLine.addLine(to: CGPoint(x: w - 2, y: y))
-                        ctx.stroke(capLine, with: .color(Color.accentColor.opacity(0.55)), style: StrokeStyle(lineWidth: 0.9, dash: [3, 2]))
-                    }
-
-                    guard !history.isEmpty else { return }
-                    let slice = history.suffix(slots)
-                    let stepX = innerW / CGFloat(slots)
-                    let barW = max(1.5, stepX - 0.9)
-                    let startSlot = slots - slice.count
-
-                    for (idx, s) in slice.enumerated() {
-                        let x = padX + CGFloat(startSlot + idx) * stepX
-                        var curY = h - 1.5
-
-                        let segs: [(Double, Color)] = [
-                            (s.gpuW, .purple.opacity(0.88)),
-                            (s.cpuW, .green.opacity(0.88)),
-                            (s.dramW, .blue.opacity(0.82)),
-                            (s.sysW, Color.primary.opacity(0.18)),
-                        ]
-                        for (val, col) in segs {
-                            guard val > 0.05 else { continue }
-                            let segH = CGFloat(min(val, ceilW) / ceilW) * innerH
-                            let topY = max(1.5, curY - segH)
-                            let drawH = curY - topY
-                            if drawH >= 0.6 {
-                                ctx.fill(Path(CGRect(x: x, y: topY, width: barW, height: drawH)), with: .color(col))
-                                curY = topY
-                            }
-                        }
-                    }
-                }
-                .frame(height: 40)
-
-                Text("\(Int(ceilW))W")
-                    .font(.system(size: 8.5, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .padding(.trailing, 4)
-                    .padding(.top, 2)
-            }
-        }
-        .padding(9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-    }
-}
-
-struct MetricCard: View {
-    let title: String
-    let primary: String
-    let secondary: String
-    let values: [Double]
-    let minVal: Double
-    let maxVal: Double
-    let tint: Color
-    var badge: String? = nil
-    var badgeTint: Color? = nil
-    var peakNote: String? = nil
-    var refValue: Double? = nil
-    var refColor: Color = .accentColor
-
-    var body: some View {
-        let effectiveBadgeTint = badgeTint ?? tint
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 4)
-                if let peakNote {
-                    Text(peakNote)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                }
-                if let badge {
-                    Text(badge)
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(effectiveBadgeTint.opacity(0.18), in: Capsule())
-                        .foregroundStyle(effectiveBadgeTint)
-                }
-            }
-            Text(primary)
-                .font(.system(size: 16.5, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            MiniHistogramView(
-                values: values,
-                minVal: minVal,
-                maxVal: maxVal,
-                tint: tint,
-                refValue: refValue,
-                refColor: refColor
-            )
-            Text(secondary)
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-        }
-        .padding(9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-    }
-}
-
-struct PopoverView: View {
-    @ObservedObject var model: MonitorModel
-
-    private func thermalColor(for level: Int) -> Color {
-        switch level {
-        case 0: return .green
-        case 1: return .yellow
-        case 2: return .orange
-        default: return .red
-        }
-    }
-
-    var body: some View {
-        let vs = model.viewState
-        let thColor = thermalColor(for: vs.thermalLevel)
-
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 8) {
-                Text("M5 Max")
-                    .font(.system(size: 13.5, weight: .semibold))
-                Text(vs.thermalLabel)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(thColor.opacity(0.16), in: Capsule())
-                    .foregroundStyle(thColor)
-                Spacer()
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(vs.daemonConnected ? Color.green : (vs.daemonBusy ? Color.orange : Color.secondary.opacity(0.5)))
-                        .frame(width: 7, height: 7)
-                    Text(vs.daemonConnected ? "Unlocked" : (vs.daemonBusy ? "Busy" : (model.isUnlocking ? "Unlocking…" : "Read-Only")))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            let hist60 = Array(vs.history.suffix(60))
-            let cpuHist = hist60.map(\.cpuW)
-            let gpuHist = hist60.map(\.gpuW)
-            let dramHist = hist60.map(\.dramW)
-            let tempHist = hist60.map(\.diePeakC)
-            let cpuPeakW = cpuHist.max() ?? vs.cpuPowerW
-            let gpuPeakW = gpuHist.max() ?? (vs.gpuPowerW + vs.gpuSramPowerW)
-            let dramPeakW = dramHist.max() ?? vs.dramPowerW
-            let tempPeakC = tempHist.max() ?? vs.diePeakTempC
-            let targetW = Int((Double(vs.gpuTargetMw) / 1000.0).rounded())
-            let liveCapW = Int((Double(vs.gpuCapMw) / 1000.0).rounded())
-            let gpuCapW: Double? = (vs.gpuIsCapped && vs.gpuTargetMw > 0) ? (Double(vs.gpuTargetMw) / 1000.0) : nil
-            let gpuBadge: String? = vs.gpuIsCapped
-                ? (vs.gpuCapOverridden ? "CLPC \(liveCapW)W" : "\(targetW)W")
-                : nil
-            let gpuBadgeTint: Color? = (vs.gpuIsCapped && vs.gpuCapOverridden) ? .orange : nil
-
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    MetricCard(
-                        title: "CPU",
-                        primary: String(format: "%.0f%%", vs.cpuPct),
-                        secondary: String(format: "%.0f°C · %.1fW", vs.cpuTempC, vs.cpuPowerW),
-                        values: cpuHist,
-                        minVal: 0.0,
-                        maxVal: nicePowerCeiling(cpuPeakW, floor: 15.0, step: 15.0),
-                        tint: .green,
-                        peakNote: hist60.count >= 2 ? String(format: "max %.0fW", cpuPeakW) : nil
-                    )
-                    MetricCard(
-                        title: "GPU",
-                        primary: String(format: "%.0f%%", vs.gpuPct),
-                        secondary: String(format: "%.0f°C · %.1fW", vs.gpuTempC, vs.gpuPowerW + vs.gpuSramPowerW),
-                        values: gpuHist,
-                        minVal: 0.0,
-                        maxVal: nicePowerCeiling(max(gpuPeakW, gpuCapW ?? 0.0), floor: 50.0, step: 25.0),
-                        tint: .purple,
-                        badge: gpuBadge,
-                        badgeTint: gpuBadgeTint,
-                        peakNote: hist60.count >= 2 ? String(format: "max %.0fW", gpuPeakW) : nil,
-                        refValue: gpuCapW
-                    )
-                }
-                HStack(spacing: 8) {
-                    MetricCard(
-                        title: "Memory",
-                        primary: String(format: "%.0f / %.0f GB", vs.memUsedGb, vs.memTotalGb),
-                        secondary: String(format: "BW %.0f GB/s · %.1fW", vs.memBwGbs, vs.dramPowerW),
-                        values: dramHist,
-                        minVal: 0.0,
-                        maxVal: nicePowerCeiling(dramPeakW, floor: 12.0, step: 6.0),
-                        tint: .blue,
-                        peakNote: hist60.count >= 2 ? String(format: "max %.1fW", dramPeakW) : nil
-                    )
-                    MetricCard(
-                        title: "Fans & Die",
-                        primary: String(format: "%.0f / %.0f", vs.fan0Rpm, vs.fan1Rpm),
-                        secondary: String(format: "Peak %.0f°C · Palm %.0f°", vs.diePeakTempC, vs.palmTempC),
-                        values: tempHist,
-                        minVal: 35.0,
-                        maxVal: 105.0,
-                        tint: .teal,
-                        badge: vs.fanManualActive ? "HOLD" : nil,
-                        peakNote: hist60.count >= 2 ? String(format: "max %.0f°", tempPeakC) : nil,
-                        refValue: 100.0,
-                        refColor: .orange
-                    )
-                }
-            }
-
-            let gpuTotalW = vs.gpuPowerW + vs.gpuSramPowerW
-            let sysOtherW = max(0.0, vs.totalPowerW - vs.cpuPowerW - gpuTotalW - vs.dramPowerW)
-            PowerHistoryCard(
-                history: vs.history,
-                totalW: vs.totalPowerW,
-                cpuW: vs.cpuPowerW,
-                gpuW: gpuTotalW,
-                dramW: vs.dramPowerW,
-                sysW: sysOtherW,
-                gpuCapW: gpuCapW
-            )
-
-            Divider()
-
-            /* GPU Power Cap Presets + Slider */
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("GPU Cap")
-                        .font(.system(size: 11.5, weight: .medium))
-                    Spacer()
-                    Text(model.gpuCapEnabled ? "\(Int(model.gpuSliderWatts.rounded())) W" : "Auto")
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(model.gpuCapEnabled ? .primary : .secondary)
-                    Toggle("GPU Cap", isOn: Binding(
-                        get: { model.gpuCapEnabled },
-                        set: { val in
-                            model.gpuCapEnabled = val
-                            model.commitControls()
-                        }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .labelsHidden()
-                    .disabled(!vs.daemonConnected)
-                }
-
-                HStack(spacing: 6) {
-                    ForEach(kPresets) { p in
-                        let selected = (model.activePresetId == p.id)
-                        Button {
-                            model.applyPreset(p)
-                        } label: {
-                            Text(p.title)
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(
-                                    selected ? Color.accentColor : Color.primary.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                )
-                                .foregroundStyle(selected ? Color.white : Color.primary)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!vs.daemonConnected)
-                    }
-                }
-
-                Slider(
-                    value: $model.gpuSliderWatts,
-                    in: 5...95,
-                    step: 1,
-                    onEditingChanged: { editing in
-                        model.isEditingGpuSlider = editing
-                        if !editing && model.gpuCapEnabled {
-                            model.commitControls()
-                        }
-                    }
-                )
-                .disabled(!vs.daemonConnected || !model.gpuCapEnabled)
-                .controlSize(.small)
-
-                if vs.gpuIsCapped && vs.gpuCapOverridden {
-                    Text("macOS CLPC overriding \(targetW)W cap under load (live ceiling \(liveCapW)W)")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange)
-                }
-            }
-
-            /* Optional Manual Fan Override */
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Fan Override")
-                        .font(.system(size: 11.5, weight: .medium))
-                    Spacer()
-                    Text(model.fanHoldEnabled ? "\(model.roundedFanTargetRpm) rpm" : "Auto")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(model.fanHoldEnabled ? .primary : .secondary)
-                    Toggle("Fan Override", isOn: Binding(
-                        get: { model.fanHoldEnabled },
-                        set: { val in
-                            model.fanHoldEnabled = val
-                            model.commitControls()
-                        }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .labelsHidden()
-                    .disabled(!vs.daemonConnected || !vs.hasValidFanRange)
-                }
-
-                if vs.hasValidFanRange {
-                    Slider(
-                        value: $model.fanSliderRpm,
-                        in: vs.fanMinRpm...vs.fanMaxRpm,
-                        onEditingChanged: { editing in
-                            model.isEditingFanSlider = editing
-                            if !editing && model.fanHoldEnabled {
-                                model.fanSliderRpm = Double(model.roundedFanTargetRpm)
-                                model.commitControls()
-                            }
-                        }
-                    )
-                    .disabled(!vs.daemonConnected || !model.fanHoldEnabled)
-                    .controlSize(.small)
-                }
-
-                if vs.thermalOverride {
-                    Text("Thermal boost active (≥100°C) · fans raised to 6k rpm")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange)
-                } else {
-                    Text("OFF = macOS Auto · ON = manual RPM (boosts to 6k if ≥100°C)")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if !vs.daemonConnected && !vs.daemonBusy {
-                HStack(spacing: 6) {
-                    Text(model.isUnlocking ? "Waiting for Touch ID / password…" : "Read-only session (no background daemon)")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(model.isUnlocking ? "Unlocking…" : "Unlock") {
-                        model.requestSessionUnlock()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                    .disabled(model.isUnlocking)
-                }
-                .padding(7)
-                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            }
-            if !model.statusNote.isEmpty {
-                Text(model.statusNote)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.orange)
-            }
-
-            Divider()
-
-            HStack {
-                Button("Reset to Auto") {
-                    model.resetToAuto()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!vs.daemonConnected)
-                Spacer()
-                Button("Quit") {
-                    NSApp.terminate(nil)
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            }
-        }
-        .padding(14)
-        .frame(width: 336)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-private let kMenuBarFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .semibold)
 
 private struct MenuBarRenderKey: Equatable {
-    let state: Int
-    let topA: Int
-    let topB: Int
-    let cpuTempC: Int
-    let gpuTempC: Int
+    let data: MenuBarData
+    let loads: [LoadSample]
     let appearanceName: NSAppearance.Name
 }
 
-/* Render ultra-compact zero-abbreviation two-line Retina status bar image:
-   Row 1: Total W  CPU W (tinted accent blue when plateau/fan hold is active)
-   Row 2: CPU °C  GPU °C
-   Zero emoji, zero letter prefixes, zero separator dots, zero left icon clutter. */
-private func makeCompactMenuBarImage(data: MenuBarData, appearance: NSAppearance) -> NSImage {
-    let valFont = kMenuBarFont
-    let primaryColor = NSColor.labelColor
-    let accentColor = NSColor.controlAccentColor
-    let warnColor = NSColor.systemOrange
-    let topColor: NSColor = (data.state == 2) ? warnColor : ((data.state == 1) ? accentColor : primaryColor)
+private let kMenuBarPlotSeconds = 40
 
-    let top = NSMutableAttributedString()
-    if data.state == 2 {
-        top.append(NSAttributedString(string: "\(data.diePeakC)°!", attributes: [.font: valFont, .foregroundColor: warnColor]))
-    } else {
-        top.append(NSAttributedString(string: "\(data.totalW)W \(data.cpuW)", attributes: [.font: valFont, .foregroundColor: topColor]))
+/* Fill the area between the horizon (y = 0) and the load curve. One point wide per second, newest
+   at the right edge. Unmeasured seconds split the curve instead of dropping it to zero. */
+private func fillLoadCurve(_ values: [Double?], width: CGFloat, height: CGFloat) {
+    let step = width / CGFloat(kMenuBarPlotSeconds - 1)
+    let firstX = width - CGFloat(values.count - 1) * step
+    var run: [NSPoint] = []
+    func finishRun() {
+        defer { run.removeAll() }
+        guard let first = run.first, let last = run.last, run.count > 1 else { return }
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: first.x, y: 0))
+        path.line(to: first)
+        for (a, b) in zip(run, run.dropFirst()) {
+            let mid = (a.x + b.x) / 2
+            path.curve(to: b, controlPoint1: NSPoint(x: mid, y: a.y), controlPoint2: NSPoint(x: mid, y: b.y))
+        }
+        path.line(to: NSPoint(x: last.x, y: 0))
+        path.close()
+        path.fill()
     }
+    for (i, value) in values.enumerated() {
+        guard let value else { finishRun(); continue }
+        run.append(NSPoint(x: firstX + CGFloat(i) * step, y: CGFloat(min(max(value, 0), 100)) / 100 * height))
+    }
+    finishRun()
+}
 
-    let bot = NSMutableAttributedString()
-    bot.append(NSAttributedString(string: "\(data.cpuTempC)° \(data.gpuTempC)°", attributes: [.font: valFont, .foregroundColor: primaryColor]))
+/* Green, orange, then pink as load rises. Averaged over 5 seconds so a brief spike does not flash. */
+private func loadColor(_ values: [Double?]) -> NSColor {
+    let recent = values.suffix(5).compactMap { $0 }
+    guard !recent.isEmpty else { return Ink.loadLowNS }
+    switch recent.reduce(0, +) / Double(recent.count) {
+    case ..<50: return Ink.loadLowNS
+    case ..<80: return Ink.loadRaisedNS
+    default: return Ink.loadHighNS
+    }
+}
 
-    let padX: CGFloat = 2.0
-    let textW = ceil(max(top.size().width, bot.size().width))
-    let totalW = padX * 2.0 + textW
-    let totalH: CGFloat = 22.0
+/* Menu bar item: total watts stacked over the last 40 seconds of load to stay narrow, drawn about one horizon with CPU
+   rising above it and GPU mirrored below. Position says which is which; colour says how
+   busy it is.
+   The number turns blue while a GPU limit or fan speed is held, otherwise yellow in
+   Low Power Mode. It gives way to the die
+   temperature during a thermal boost, and to "SSD!" once a day's writes pass the alert level,
+   until the popover is opened. */
+private func makeMenuBarImage(data: MenuBarData, loads: [LoadSample], appearance: NSAppearance) -> NSImage {
+    let label: String
+    let color: NSColor
+    if data.state == 2 {
+        label = "\(data.diePeakC.map(String.init) ?? "–")°!"
+        color = Ink.warningNS
+    } else if data.ssdAlert {
+        label = "SSD!"
+        color = Ink.warningNS
+    } else {
+        label = "\(data.totalW.map(String.init) ?? "–")W"
+        color = data.state == 1 ? Ink.heldNS : (data.lowPowerMode ? Ink.lowPowerNS : .labelColor)
+    }
+    let text = NSAttributedString(string: label, attributes: [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold), .foregroundColor: color,
+    ])
+    let textSize = text.size()
+    let half: CGFloat = 4.5, horizon: CGFloat = 5.5
+    let size = NSSize(width: max(30, ceil(textSize.width)), height: 22)
 
-    let img = NSImage(size: NSSize(width: totalW, height: totalH), flipped: false) { _ in
+    let img = NSImage(size: size, flipped: false) { _ in
         appearance.performAsCurrentDrawingAppearance {
-            let topX = padX + (textW - top.size().width) * 0.5
-            let botX = padX + (textW - bot.size().width) * 0.5
-            top.draw(at: NSPoint(x: topX, y: 10.5))
-            bot.draw(at: NSPoint(x: botX, y: 0.5))
+            text.draw(at: NSPoint(x: (size.width - textSize.width) / 2, y: size.height - textSize.height + 0.5))
+
+            NSColor.labelColor.withAlphaComponent(0.55).setFill()
+            NSRect(x: 0, y: horizon - 0.25, width: size.width, height: 0.5).fill()   // the horizon stays when idle
+
+            for (values, direction) in [(loads.map(\.cpu), CGFloat(1)), (loads.map(\.gpu), CGFloat(-1))] {
+                NSGraphicsContext.saveGraphicsState()
+                let t = NSAffineTransform()
+                t.translateX(by: 0, yBy: horizon + direction * 0.25)
+                t.scaleX(by: 1, yBy: direction)
+                t.concat()
+                loadColor(values).setFill()
+                fillLoadCurve(values, width: size.width, height: half)
+                NSGraphicsContext.restoreGraphicsState()
+            }
         }
         return true
     }
     img.isTemplate = false
     return img
+}
+
+private func menuBarDescription(_ d: MenuBarData) -> String {
+    let pct = { (v: Double?) in v.map { "\(Int($0.rounded()))%" } ?? "unavailable" }
+    return "CPU \(pct(d.cpuPct)) above the line, GPU \(pct(d.gpuPct)) below. Total power \(d.totalW.map { "\($0) W" } ?? "unavailable")."
+        + (d.lowPowerMode ? " Low Power Mode is on." : "")
 }
 
 private let kNoopSignalHandler: @convention(c) (Int32) -> Void = { _ in }
@@ -1660,6 +1352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var popover: NSPopover!
     private var hostingController: NSHostingController<PopoverView>?
     private var lastMenuBarKey: MenuBarRenderKey?
+    private var loads: [LoadSample] = []
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
     private let model = MonitorModel()
@@ -1697,15 +1390,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let btn = statusItem.button {
             btn.title = ""
             btn.imagePosition = .imageOnly
-            let placeholder = MenuBarData(
-                totalW: 0, cpuW: 0, gpuW: 0,
-                cpuTempC: 0, gpuTempC: 0, diePeakC: 0, state: 0
-            )
+            let placeholder = MenuBarData()
             let appearance = btn.effectiveAppearance
-            lastMenuBarKey = MenuBarRenderKey(
-                state: 0, topA: 0, topB: 0, cpuTempC: 0, gpuTempC: 0, appearanceName: appearance.name
-            )
-            btn.image = makeCompactMenuBarImage(data: placeholder, appearance: appearance)
+            lastMenuBarKey = MenuBarRenderKey(data: placeholder, loads: [], appearanceName: appearance.name)
+            btn.image = makeMenuBarImage(data: placeholder, loads: [], appearance: appearance)
             btn.action = #selector(togglePopover(_:))
             btn.target = self
         }
@@ -1718,19 +1406,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         model.onStatusBarUpdate = { [weak self] data in
             guard let self, let btn = self.statusItem.button else { return }
             let appearance = btn.effectiveAppearance
-            let key = MenuBarRenderKey(
-                state: data.state,
-                topA: data.state == 2 ? data.diePeakC : data.totalW,
-                topB: data.state == 2 ? 0 : data.cpuW,
-                cpuTempC: data.cpuTempC,
-                gpuTempC: data.gpuTempC,
-                appearanceName: appearance.name
-            )
+            self.loads.append(LoadSample(cpu: data.cpuPct, gpu: data.gpuPct))
+            self.loads.removeFirst(max(0, self.loads.count - kMenuBarPlotSeconds))
+            let key = MenuBarRenderKey(data: data, loads: self.loads, appearanceName: appearance.name)
             guard key != self.lastMenuBarKey else { return }
             self.lastMenuBarKey = key
             btn.title = ""
             btn.imagePosition = .imageOnly
-            btn.image = makeCompactMenuBarImage(data: data, appearance: appearance)
+            btn.image = makeMenuBarImage(data: data, loads: self.loads, appearance: appearance)
+            btn.toolTip = menuBarDescription(data)
+            btn.setAccessibilityLabel(menuBarDescription(data))
         }
         model.start()
     }

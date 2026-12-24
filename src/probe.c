@@ -1,10 +1,12 @@
 #include "probe.h"
 #include "gpu.h"
 #include "sensors.h"
+#include "ssd.h"
 #include "smc.h"
 
 #include <mach/mach_error.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -277,6 +279,15 @@ int anemokey_probe(void) {
     return failed ? 1 : 0;
 }
 
+/* An unavailable reading prints as null, so a consumer cannot mistake it for zero. */
+static void json_num(const char *name, double v, int decimals) {
+    if (isfinite(v)) {
+        printf("\"%s\":%.*f,", name, decimals, v);
+    } else {
+        printf("\"%s\":null,", name);
+    }
+}
+
 int anemokey_probe_json(void) {
     AnemokeySensors *s = sensors_create();
     if (s == NULL) {
@@ -295,20 +306,41 @@ int anemokey_probe_json(void) {
 
     const char *thermal_names[] = {"Nominal", "Fair", "Serious", "Critical"};
     const char *th = (t.thermal_level >= 0 && t.thermal_level <= 3) ? thermal_names[t.thermal_level] : "Unknown";
-    printf(
-        "{\"cpu_pct\":%.1f,\"cpu_temp_c\":%.1f,\"cpu_peak_c\":%.1f,\"cpu_w\":%.2f,"
-        "\"gpu_pct\":%.1f,\"gpu_temp_c\":%.1f,\"gpu_peak_c\":%.1f,\"gpu_w\":%.2f,\"gpu_sram_w\":%.2f,"
-        "\"gpu_cap_mw\":%d,\"gpu_capped\":%s,"
-        "\"mem_used_gb\":%.2f,\"mem_total_gb\":%.0f,\"mem_bw_gbs\":%.1f,\"dram_w\":%.2f,"
-        "\"ane_bw_gbs\":%.2f,\"soc_w\":%.2f,\"total_w\":%.2f,\"palm_temp_c\":%.1f,\"thermal\":\"%s\","
-        "\"fan0_rpm\":%.1f,\"fan1_rpm\":%.1f,\"fan_min_rpm\":%.0f,\"fan_max_rpm\":%.0f,"
-        "\"fan0_mode\":%u,\"fan1_mode\":%u}\n",
-        t.cpu_usage_pct, t.cpu_temp_c, t.cpu_peak_temp_c, t.cpu_power_w,
-        t.gpu_usage_pct, t.gpu_temp_c, t.gpu_peak_temp_c, t.gpu_power_w, t.gpu_sram_power_w,
-        t.gpu_cap_mw, t.gpu_is_capped ? "true" : "false",
-        t.mem_used_gb, t.mem_total_gb, t.mem_bw_gbs, t.dram_power_w,
-        t.ane_bw_gbs, t.soc_power_w, t.total_power_w, t.palm_temp_c, th,
-        t.fan_rpm[0], t.fan_rpm[1], t.fan_min_rpm, t.fan_max_rpm,
-        t.fan_mode[0], t.fan_mode[1]);
+    SsdHealth ssd;
+    SsdReader *reader = ssd_open();
+    int have_ssd = ssd_read(reader, &ssd);
+    ssd_close(reader);
+
+    printf("{");
+    json_num("cpu_pct", t.cpu_usage_pct, 1);
+    json_num("cpu_temp_c", t.cpu_temp_c, 1);
+    json_num("cpu_peak_c", t.cpu_peak_temp_c, 1);
+    json_num("cpu_w", t.cpu_power_w, 2);
+    json_num("gpu_pct", t.gpu_usage_pct, 1);
+    json_num("gpu_temp_c", t.gpu_temp_c, 1);
+    json_num("gpu_peak_c", t.gpu_peak_temp_c, 1);
+    json_num("gpu_w", t.gpu_power_w, 2);
+    json_num("gpu_sram_w", t.gpu_sram_power_w, 2);
+    printf("\"gpu_cap_mw\":%d,\"gpu_capped\":%s,", t.gpu_cap_mw, t.gpu_is_capped ? "true" : "false");
+    json_num("mem_used_gb", t.mem_used_gb, 2);
+    json_num("mem_total_gb", t.mem_total_gb, 0);
+    json_num("mem_bw_gbs", t.mem_bw_gbs, 1);
+    json_num("dram_w", t.dram_power_w, 2);
+    json_num("ane_bw_gbs", t.ane_bw_gbs, 2);
+    json_num("soc_w", t.soc_power_w, 2);
+    json_num("total_w", t.total_power_w, 2);
+    json_num("palm_temp_c", t.palm_temp_c, 1);
+    printf("\"thermal\":\"%s\",", th);
+    json_num("fan0_rpm", t.fan_rpm[0], 1);
+    json_num("fan1_rpm", t.fan_rpm[1], 1);
+    int have_range = t.fan_max_rpm > t.fan_min_rpm;
+    json_num("fan_min_rpm", have_range ? t.fan_min_rpm : NAN, 0);
+    json_num("fan_max_rpm", have_range ? t.fan_max_rpm : NAN, 0);
+    json_num("ssd_written_tb", have_ssd ? (double)ssd.bytes_written / 1e12 : NAN, 3);
+    json_num("ssd_life_used_pct", have_ssd ? ssd.percent_used : NAN, 0);
+    json_num("ssd_spare_pct", have_ssd ? ssd.spare_pct : NAN, 0);
+    json_num("ssd_media_errors", have_ssd ? (double)ssd.media_errors : NAN, 0);
+    json_num("ssd_temp_c", have_ssd ? ssd.temp_c : NAN, 0);
+    printf("\"fan0_mode\":%u,\"fan1_mode\":%u}\n", t.fan_mode[0], t.fan_mode[1]);
     return 0;
 }

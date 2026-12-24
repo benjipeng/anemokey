@@ -7,6 +7,20 @@ Combines three hardware interfaces without kernel extensions, without disabling 
 - **Apple GPU (`AGXAcceleratorG17X`)**: live `FilteredGPUPower`, `MaxGPUAbsolutePower`, and hard wattage plateau via `IORegistryEntrySetCFProperties` (`SetMaxGPUAbsolutePower` + `AbsoluteTarget`).
 - **IOReport (`libIOReport.dylib`) & Mach**: unprivileged CPU/GPU/ANE utilization, memory usage & AMCC bandwidth (`PMP0`), and CPU cluster power.
 
+- **NVMe SMART (`NVMeSMARTLib.plugin`)**: the SSD's own lifetime write counter and wear estimate, read without root.
+
+## Reading the Numbers
+
+- A value that cannot be measured shows as `–` in the app and `null` in `--json`, never as zero. Failed sensors are retried every 30 seconds.
+- **CPU watts are an estimate** (marked `~`). The same four-thread load has read anywhere from about 1 W to 7 W. "Rest of the Mac" is the total minus the measured parts, so it inherits that error.
+- **The GPU limit** is an average, not a ceiling: single seconds can overshoot. The popover warns only when the 10 second average exceeds the limit by more than 10% (at least 1 W). macOS sometimes moves the ceiling by itself; each time, a `gpu_limit_context` line in `~/Library/Logs/Anemokey/anemokey.log` records what the Mac was doing.
+- **Busiest apps** covers your own processes, with helpers added together. CPU is a share of the whole Mac. Processes that start and finish between two samples (2 s) are missed.
+- **SSD writes** come from the drive's counter, so writes made while Anemokey is closed still count. If that stretch crosses midnight it is reported separately, because it cannot be split by day.
+- The menu bar shows total watts and the last 40 seconds of load: CPU rises above the line, GPU falls below it. Each half is green below 50%, orange from 50%, and pink from 80%, averaged over 5 seconds. Hover for the percentages.
+- Total watts turn yellow while Low Power Mode is on, because it lowers every power reading. In the menu bar, blue (a GPU limit or fan speed is held) takes precedence.
+- The menu bar shows `SSD!` when one day's writes pass 500 GB or three times your median day, whichever is higher. The median needs seven fully counted days. Opening the popover clears the flag for that day.
+- Anemokey keeps its own writes small: the SSD history is one file of a few KB, saved at most hourly, at midnight, and on quit; the event log is capped at 768 KB.
+
 ## Zero-Install Session Mode (Default)
 
 `build/Anemokey.app` is self-contained and bundles its session helper (`Contents/MacOS/anemokeyd`):
@@ -16,14 +30,15 @@ Combines three hardware interfaces without kernel extensions, without disabling 
   sed 's/^#auth/auth/' /etc/pam.d/sudo_local.template | sudo tee /etc/pam.d/sudo_local
   ```
 - No `/Library/LaunchDaemons` plist, no `/etc/sudoers.d` rule, and no background process left behind after quitting.
-- While open, GPU presets (`7W`, `12W`, `25W`, `Auto`) and independent `Fan Override` sliders talk over `/var/run/dev.ac.anemokeyd/sock` (`<uid>:wheel 0600` + `getpeereid()` check) with zero further prompts. Changing GPU cap presets never modifies active fan settings.
-- **Automatic cleanup & safety**: on `Quit`, crash, or `SIGKILL`, both socket EOF and `kqueue(EVFILT_PROC, NOTE_EXIT)` immediately restore automatic fans (`F*md=0`) and uncapped GPU (`AbsoluteTarget=-1000`), delete the socket directory, and exit the helper. Pre-sleep restore (`IORegisterForSystemPower`) and a boost-only thermal guard (sustained `>= 100°C` for 6s raises manual fans to at least `6000 rpm`, clearing at `<= 90°C`, never slowing a higher manual RPM and never yielding down to slower macOS Auto) run throughout the session.
-- Canceling the launch prompt keeps `Anemokey.app` running in read-only telemetry mode with an `Unlock` button in the popover.
+- While open, the GPU limit (`Auto`, `7 W`, `12 W`, `25 W`, `Custom`) and the independent `Fans` control (`Auto`, `Manual`) talk over `/var/run/dev.ac.anemokeyd/sock` (`<uid>:wheel 0600` + `getpeereid()` check) with zero further prompts. Changing GPU cap presets never modifies active fan settings.
+- **Automatic cleanup & safety**: on `Quit`, crash, or `SIGKILL`, both socket EOF and `kqueue(EVFILT_PROC, NOTE_EXIT)` immediately restore automatic fans (`F*md=0`) and uncapped GPU (`AbsoluteTarget=-1000`), delete the socket directory, and exit the helper. Pre-sleep restore (`IORegisterForSystemPower`) and a fan handover policy: when the hottest die sensor averages `>= 100°C` over about 10 s, the fans go to macOS. If macOS wants more than your speed it keeps them, and your speed returns as soon as it wants less, so Anemokey never picks a speed of its own. Both run throughout the session.
+- Canceling the launch prompt keeps `Anemokey.app` running in read-only telemetry mode with an `Unlock fan and GPU controls` button in the popover.
 
 ## Build & Run
 
 ```bash
 make
+make test    # SSD daily totals and fan handover logic
 open build/Anemokey.app
 ```
 

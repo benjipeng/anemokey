@@ -21,6 +21,7 @@
  */
 
 #include "daemon_log.h"
+#include "fan_policy.h"
 #include "gpu.h"
 #include "sensors.h"
 #include "smc.h"
@@ -61,10 +62,6 @@ enum {
 static const char *const kDefaultSocketDir = "/var/run/dev.ac.anemokeyd";
 static const char *const kDefaultSocketPath = "/var/run/dev.ac.anemokeyd/sock";
 static const char *const kDefaultLockPath = "/var/run/dev.ac.anemokeyd/lock";
-static const double kThermalTripC = 100.0;
-static const double kThermalClearC = 90.0;
-static const int kThermalHotTicks = 3;      /* 3 x 2s watchdog ticks = 6s sustained >= 100 C */
-static const int32_t kThermalBoostRpm = 6000;
 static const uint64_t kGpuDriftSummaryNs = 300ULL * 1000000000ULL;
 static const uint64_t kGpuTransitionLogCooldownNs = 30ULL * 1000000000ULL;
 
@@ -98,9 +95,8 @@ typedef struct {
     uint64_t gpu_transition_last_log_ns;
     int fan_manual;
     int32_t fan_target_rpm;
-    int thermal_override;
-    int thermal_hot_count;
-    int thermal_fail_count;
+    FanPolicy fan_policy;
+    double fan_system_rpm; /* macOS's target at the last tick while it had the fans */
     int suspended;
     double last_die_peak_c;
     uint64_t last_watchdog_ns;
@@ -366,26 +362,24 @@ static int restore_gpu_uncap(DaemonState *st) {
     return 1;
 }
 
-static int32_t thermal_boost_rpm(const DaemonState *st) {
-    int32_t boost = kThermalBoostRpm;
-    if ((float)boost > st->fan_max_rpm) {
-        boost = (int32_t)st->fan_max_rpm;
-    }
-    if ((float)boost < st->fan_min_rpm) {
-        boost = (int32_t)st->fan_min_rpm;
-    }
-    return boost;
-}
-
-static int32_t effective_manual_rpm(const DaemonState *st) {
-    int32_t target = st->fan_target_rpm;
-    if (st->thermal_override) {
-        int32_t boost = thermal_boost_rpm(st);
-        if (boost > target) {
-            target = boost;
+/* What macOS is asking the fans to do. Only meaningful while they are in automatic mode. */
+static double system_fan_target(const DaemonState *st) {
+    double target = NAN;
+    for (unsigned f = 0; f < st->fan_count; f++) {
+        char key[5];
+        fan_key_name(key, f, "Tg");
+        SmcValue v = smc_read(st->smc_conn, key);
+        if (ok_smc(&v) && v.size >= 4 && strcmp(v.type, "flt ") == 0) {
+            target = fmax(target, (double)smc_decode_flt(v.bytes)); /* fmax ignores NAN */
         }
     }
     return target;
+}
+
+static void drop_fan_lease(DaemonState *st) {
+    st->fan_manual = 0;
+    st->fan_target_rpm = 0;
+    fan_policy_reset(&st->fan_policy);
 }
 
 static void restore_all(DaemonState *st, int clear_lease) {
@@ -395,10 +389,7 @@ static void restore_all(DaemonState *st, int clear_lease) {
     if (clear_lease) {
         st->gpu_capped = 0;
         st->gpu_target_mw = 0;
-        st->fan_manual = 0;
-        st->fan_target_rpm = 0;
-        st->thermal_override = 0;
-        st->thermal_hot_count = 0;
+        drop_fan_lease(st);
     }
 }
 
@@ -416,12 +407,10 @@ static void reapply_lease(DaemonState *st) {
         (void)restore_gpu_uncap(st);
     }
     if (st->fan_manual && st->fan_target_rpm > 0) {
-        if (!apply_fans_manual(st, effective_manual_rpm(st))) {
-            daemon_log_append(&g_log, "WARN", "fan_reapply_fail target_rpm=%d", effective_manual_rpm(st));
-            st->fan_manual = 0;
-            st->fan_target_rpm = 0;
-            st->thermal_override = 0;
-            st->thermal_hot_count = 0;
+        fan_policy_user_set(&st->fan_policy);
+        if (!apply_fans_manual(st, st->fan_target_rpm)) {
+            daemon_log_append(&g_log, "WARN", "fan_reapply_fail target_rpm=%d", st->fan_target_rpm);
+            drop_fan_lease(st);
         }
     } else {
         (void)restore_fans_auto(st);
@@ -547,66 +536,40 @@ static void watchdog_tick(DaemonState *st, int force) {
         (now - st->last_watchdog_ns) < (uint64_t)kWatchdogMs * 1000000ULL) {
         return;
     }
+    double dt_s = (st->last_watchdog_ns != 0) ? (double)(now - st->last_watchdog_ns) / 1e9 : kWatchdogMs / 1e3;
     st->last_watchdog_ns = now;
 
-    double peak = 0.0;
+    double peak = NAN;
     if (st->sensors != NULL && sensors_read_die_peak_c(st->sensors, &peak)) {
-        st->thermal_fail_count = 0;
         st->last_die_peak_c = peak;
-        int32_t boost_rpm = thermal_boost_rpm(st);
-        if (!st->thermal_override && st->fan_manual && st->fan_target_rpm < boost_rpm) {
-            if (peak >= kThermalTripC) {
-                st->thermal_hot_count++;
-                if (st->thermal_hot_count >= kThermalHotTicks) {
-                    st->thermal_override = 1;
-                    daemon_log_append(&g_log, "WARN",
-                                      "thermal_boost_on peak_c=%.1f from_rpm=%d to_rpm=%d",
-                                      peak, st->fan_target_rpm, boost_rpm);
-                    if (!st->suspended && !apply_fans_manual(st, boost_rpm)) {
-                        st->fan_manual = 0;
-                        st->fan_target_rpm = 0;
-                        st->thermal_override = 0;
-                        st->thermal_hot_count = 0;
-                    }
-                }
-            } else {
-                st->thermal_hot_count = 0;
-            }
-        } else if (st->thermal_override && peak <= kThermalClearC) {
-            daemon_log_append(&g_log, "INFO",
-                              "thermal_boost_off peak_c=%.1f restore_rpm=%d",
-                              peak, st->fan_target_rpm);
-            st->thermal_override = 0;
-            st->thermal_hot_count = 0;
-            if (!st->suspended && st->fan_manual && st->fan_target_rpm > 0) {
-                if (!apply_fans_manual(st, st->fan_target_rpm)) {
-                    st->fan_manual = 0;
-                    st->fan_target_rpm = 0;
-                }
-            }
-        } else if (!st->fan_manual || st->fan_target_rpm >= boost_rpm) {
-            st->thermal_hot_count = 0;
-            st->thermal_override = 0;
-        }
     } else {
-        st->thermal_fail_count++;
-        int32_t boost_rpm = thermal_boost_rpm(st);
-        if (!st->thermal_override && st->fan_manual && st->thermal_fail_count >= 3 &&
-            st->fan_target_rpm < boost_rpm) {
-            daemon_log_append(&g_log, "WARN",
-                              "thermal_sensor_fail fails=%d boost_rpm=%d",
-                              st->thermal_fail_count, boost_rpm);
-            st->thermal_override = 1;
-            if (!st->suspended && !apply_fans_manual(st, boost_rpm)) {
-                st->fan_manual = 0;
-                st->fan_target_rpm = 0;
-                st->thermal_override = 0;
+        peak = NAN;
+    }
+    if (!st->suspended && st->fan_manual) {
+        FanPolicy *fp = &st->fan_policy;
+        double held_s = fp->since_s + dt_s;
+        st->fan_system_rpm = fp->system_has_fans ? system_fan_target(st) : NAN;
+        switch (fan_policy_step(fp, peak, st->fan_system_rpm, st->fan_target_rpm, st->fan_max_rpm, dt_s)) {
+        case FAN_HAND_OVER:
+            daemon_log_append(&g_log, "INFO", "fan_handover avg_c=%.1f peak_c=%.1f user_rpm=%d",
+                              fp->avg_c, peak, st->fan_target_rpm);
+            (void)restore_fans_auto(st);
+            break;
+        case FAN_TAKE_BACK:
+            daemon_log_append(&g_log, "INFO", "fan_takeback avg_c=%.1f system_rpm=%.0f user_rpm=%d after_s=%.0f",
+                              fp->avg_c, st->fan_system_rpm, st->fan_target_rpm, held_s);
+            if (!apply_fans_manual(st, st->fan_target_rpm)) {
+                daemon_log_append(&g_log, "WARN", "fan_reapply_fail target_rpm=%d", st->fan_target_rpm);
+                drop_fan_lease(st);
             }
+            break;
+        case FAN_KEEP:
+            break;
         }
     }
 
     /* Detect if macOS thermalmonitord reclaimed manual fans externally so STATUS stays truthful. */
-    if (!st->suspended && st->fan_manual && st->smc_conn != 0) {
+    if (!st->suspended && st->fan_manual && !st->fan_policy.system_has_fans && st->smc_conn != 0) {
         int any_read = 0;
         int any_manual = 0;
         for (unsigned f = 0; f < st->fan_count; f++) {
@@ -622,10 +585,7 @@ static void watchdog_tick(DaemonState *st, int force) {
         }
         if (any_read && !any_manual) {
             daemon_log_append(&g_log, "WARN", "external_fan_reset");
-            st->fan_manual = 0;
-            st->fan_target_rpm = 0;
-            st->thermal_override = 0;
-            st->thermal_hot_count = 0;
+            drop_fan_lease(st);
         }
     }
 }
@@ -725,7 +685,7 @@ static void handle_status(DaemonState *st, int fd) {
         (double)st->fan_min_rpm,
         (double)st->fan_max_rpm,
         st->last_die_peak_c,
-        st->thermal_override,
+        st->fan_policy.system_has_fans,
         (unsigned long long)daemon_log_head_seq(&g_log));
     write_all(fd, resp);
 }
@@ -867,40 +827,29 @@ static void handle_line(DaemonState *st, int fd, char *line) {
                 write_all(fd, "ERR fan auto restore failed\n");
                 return;
             }
-            st->fan_manual = 0;
-            st->fan_target_rpm = 0;
-            st->thermal_override = 0;
-            st->thermal_hot_count = 0;
-        } else if (want_fan == 1) {
-            int32_t boost_rpm = thermal_boost_rpm(st);
-            if (fan_rpm >= boost_rpm) {
-                /* User target is already at or above the thermal boost floor. */
-                st->thermal_override = 0;
-                st->thermal_hot_count = 0;
-            }
-            int32_t applied_rpm = (st->thermal_override && boost_rpm > fan_rpm) ? boost_rpm : fan_rpm;
-            if (!apply_fans_manual(st, applied_rpm)) {
+            drop_fan_lease(st);
+        } else if (want_fan == 1 && !(st->fan_manual && st->fan_target_rpm == fan_rpm)) {
+            /* An unchanged speed is skipped so that changing the GPU limit never disturbs the fans. */
+            if (!apply_fans_manual(st, fan_rpm)) {
                 /* apply_fans_manual() yields fans back to auto on failure; keep lease state accurate. */
-                st->fan_manual = 0;
-                st->fan_target_rpm = 0;
-                st->thermal_override = 0;
-                st->thermal_hot_count = 0;
+                drop_fan_lease(st);
                 if (gpu_changed) rollback_gpu(st, prev_gpu_capped, prev_gpu_target);
                 write_all(fd, "ERR fan manual write failed\n");
                 return;
             }
             st->fan_manual = 1;
             st->fan_target_rpm = fan_rpm;
+            fan_policy_user_set(&st->fan_policy);
         }
 
         char resp[128];
         char gpu_s[24], rpm_s[24];
         if (st->gpu_capped) snprintf(gpu_s, sizeof gpu_s, "%d", st->gpu_target_mw);
         else snprintf(gpu_s, sizeof gpu_s, "auto");
-        if (st->fan_manual) snprintf(rpm_s, sizeof rpm_s, "%d", effective_manual_rpm(st));
+        if (st->fan_manual) snprintf(rpm_s, sizeof rpm_s, "%d", st->fan_target_rpm);
         else snprintf(rpm_s, sizeof rpm_s, "auto");
-        snprintf(resp, sizeof resp, "OK gpu=%s rpm=%s override=%d\n", gpu_s, rpm_s, st->thermal_override);
-        daemon_log_append(&g_log, "INFO", "control_set gpu=%s rpm=%s override=%d", gpu_s, rpm_s, st->thermal_override);
+        snprintf(resp, sizeof resp, "OK gpu=%s rpm=%s\n", gpu_s, rpm_s);
+        daemon_log_append(&g_log, "INFO", "control_set gpu=%s rpm=%s", gpu_s, rpm_s);
         write_all(fd, resp);
         return;
     }

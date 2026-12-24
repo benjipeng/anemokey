@@ -56,6 +56,8 @@ int gpu_read_snapshot(io_service_t service, GpuSnapshot *out) {
         return 0;
     }
     memset(out, 0, sizeof *out);
+    out->filtered_power_mw = -1; /* -1 = not reported */
+    out->device_util_pct = -1;
     int got_max = read_cf_int32_prop(service, CFSTR("MaxGPUAbsolutePower"), &out->max_power_mw);
     int got_flt = read_cf_int32_prop(service, CFSTR("FilteredGPUPower"), &out->filtered_power_mw);
 

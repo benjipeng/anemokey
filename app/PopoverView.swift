@@ -1,0 +1,494 @@
+import AppKit
+import SwiftUI
+
+/* The popover answers one question first: where are the watts going? One stacked chart shows it
+   over time, and the table under it is also the chart's legend, in the same top-to-bottom order.
+   Colours follow the app icon's blue, amber, and teal, checked for colour-blind separation. Every
+   colour is paired with a label; the ones used for text are deeper. */
+enum Ink {
+    static let cpu = adaptive(0x2388F2, 0x3F9BFF)
+    static let gpu = adaptive(0xFF8330, 0xF0762A)
+    static let memory = adaptive(0x00B796, 0x0FB392)
+    static let ssd = adaptive(0x7A5AF0, 0x9B82FF)
+    static let rest = adaptive(0xDADDE1, 0x4A4E54)
+    static let warning = adaptive(0xC2410C, 0xFF9F2E)
+    static let lowPower = adaptive(0x9A6A00, 0xFFD60A)
+
+    /* The menu bar stays pastel and quiet; the popover above is where colour is loud. */
+    static let loadLowNS = adaptiveNS(0x86C79C, 0xA2D9B4)
+    static let loadRaisedNS = adaptiveNS(0xF0AC70, 0xF5BE8E)
+    static let loadHighNS = adaptiveNS(0xEC8499, 0xF59DB0)
+    static let warningNS = adaptiveNS(0xAD4F2E, 0xF4A98C)
+    static let heldNS = adaptiveNS(0x4568A3, 0xA9C4F5)
+    static let lowPowerNS = adaptiveNS(0x856514, 0xF3DD94)
+    static let hairline = Color.primary.opacity(0.1)
+
+    private static func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
+        Color(nsColor: adaptiveNS(light, dark))
+    }
+
+    private static func adaptiveNS(_ light: UInt32, _ dark: UInt32) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let hex = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+                           green: CGFloat((hex >> 8) & 0xFF) / 255,
+                           blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+        }
+    }
+}
+
+private enum Format {
+    static let missing = "–"
+
+    static func watts(_ v: Double?) -> String { v.map { String(format: "%.1f W", $0) } ?? missing }
+    static func roughWatts(_ v: Double?) -> String { v.map { String(format: "~%.0f W", $0) } ?? missing }
+    static func percent(_ v: Double?) -> String { v.map { String(format: "%.0f%%", $0) } ?? missing }
+    static func degrees(_ v: Double?) -> String { v.map { String(format: "%.0f°", $0) } ?? missing }
+
+    static func bytes(_ v: UInt64) -> String {
+        let gb = Double(v) / 1e9
+        if gb >= 1000 { return String(format: "%.1f TB", gb / 1000) }
+        return String(format: gb < 10 ? "%.1f GB" : "%.0f GB", gb)
+    }
+
+    static func rate(_ v: Double?) -> String {
+        guard let v else { return missing }
+        let mb = v / 1e6
+        if mb >= 1000 { return String(format: "%.1f GB/s", mb / 1000) }
+        return String(format: mb < 10 ? "%.1f MB/s" : "%.0f MB/s", mb)
+    }
+
+    static func day(_ key: String) -> String {
+        let p = key.split(separator: "-").compactMap { Int($0) }
+        guard p.count == 3,
+              let date = Calendar.current.date(from: DateComponents(year: p[0], month: p[1], day: p[2])) else { return key }
+        return date.formatted(.dateTime.month(.abbreviated).day())
+    }
+}
+
+/* Stacked power over the last 90 seconds. Stable loads sit at the bottom so movement in the CPU
+   and GPU is not shaken by what is underneath. Seconds without a total are left empty. */
+private struct PowerChart: View {
+    let history: [HistorySample]
+    @Binding var secondsAgo: Int?
+
+    private static let slots = MonitorModel.maxHistoryCount
+
+    static func ceiling(_ history: [HistorySample]) -> Double {
+        let peak = history.compactMap(\.totalW).max() ?? 0
+        return max(40, (peak * 1.08 / 20).rounded(.up) * 20)
+    }
+
+    var body: some View {
+        let top = Self.ceiling(history)
+        Canvas { ctx, size in
+            let step = size.width / CGFloat(Self.slots)
+            let first = Self.slots - history.count
+            let scale = size.height / CGFloat(top)
+
+            for (i, s) in history.enumerated() {
+                guard let rest = s.restW else { continue }
+                let x = CGFloat(first + i) * step
+                let faded = secondsAgo != nil && secondsAgo != history.count - 1 - i
+                var y = size.height
+                for (watts, color) in [(rest, Ink.rest), (s.memoryW ?? 0, Ink.memory),
+                                       (s.gpuW ?? 0, Ink.gpu), (s.cpuW ?? 0, Ink.cpu)] {
+                    let h = CGFloat(watts) * scale
+                    guard h > 0.25 else { continue }
+                    /* A sliver of background between layers keeps neighbours distinct without colour. */
+                    let gap: CGFloat = h > 3 ? 1 : 0
+                    ctx.fill(Path(CGRect(x: x, y: y - h + gap, width: step - 0.75, height: h - gap)),
+                             with: .color(color.opacity(faded ? 0.35 : 1)))
+                    y -= h
+                }
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            Text("\(Int(top)) W")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+        }
+        .overlay(alignment: .bottom) { Ink.hairline.frame(height: 1) }
+        .overlay {
+            GeometryReader { geo in
+                Color.clear.contentShape(Rectangle()).onContinuousHover { phase in
+                    guard case .active(let p) = phase else { secondsAgo = nil; return }
+                    let slot = Int(p.x / geo.size.width * CGFloat(Self.slots))
+                    let ago = Self.slots - 1 - slot
+                    secondsAgo = (0..<history.count).contains(ago) ? ago : nil
+                }
+            }
+        }
+        .frame(height: 56)
+        .accessibilityElement()
+        .accessibilityLabel("Power over the last 90 seconds")
+        .accessibilityValue(Format.watts(history.last?.totalW))
+    }
+}
+
+private struct SSDSection: View {
+    let ssd: SSDSnapshot
+    let topWriter: AppUse?
+    @State private var hoveredDay: Int?
+
+    private struct Bar { let label: String; let bytes: UInt64; let partial: Bool }
+
+    private func bars(_ s: SSDSummary) -> [Bar] {
+        s.days.suffix(13).map { Bar(label: Format.day($0.day), bytes: $0.bytes, partial: !$0.complete) }
+            + [Bar(label: "Today", bytes: s.todayBytes, partial: false)]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .bottom, spacing: 0) {
+                figure(heading, value).frame(width: 144, alignment: .leading)
+                if let s = ssd.summary, !s.days.isEmpty {
+                    chart(bars(s), alert: s.alertBytes)
+                } else {
+                    figure("Writing now", Format.rate(ssd.writeRate))
+                }
+            }
+            if let s = ssd.summary, s.isOverAlert {
+                Notice("More than your \(Format.bytes(s.alertBytes)) alert level for one day.")
+            }
+            Text(footnote)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func figure(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(value).font(.system(size: 16, weight: .medium)).monospacedDigit()
+        }
+        .lineLimit(1)
+    }
+
+    private var hovered: Bar? {
+        guard let s = ssd.summary, let i = hoveredDay else { return nil }
+        let all = bars(s)
+        return all.indices.contains(i) ? all[i] : nil
+    }
+
+    private var heading: String {
+        if let h = hovered { return h.partial ? "\(h.label), part of the day" : h.label }
+        guard let since = ssd.summary?.countingSince else { return "SSD writes today" }
+        return "SSD writes since \(since.formatted(date: .omitted, time: .shortened))"
+    }
+
+    private var value: String {
+        if let h = hovered { return Format.bytes(h.bytes) }
+        return ssd.summary.map { Format.bytes($0.todayBytes) } ?? Format.missing
+    }
+
+    private var footnote: String {
+        guard let life = ssd.lifetimeBytes, let used = ssd.percentUsed else {
+            return "The SSD isn't reporting its counters. Checking again every minute."
+        }
+        var text = ""
+        if let s = ssd.summary, !s.days.isEmpty { text = "Writing \(Format.rate(ssd.writeRate)) now. " }
+        if let w = topWriter { text += "\(w.name) is writing the most, \(Format.rate(w.writeRate)). " }
+        text += "\(used)% of rated life used, \(Format.bytes(life)) in total"
+        text += ssd.tempC.map { ", \($0)°." } ?? "."
+        if let gap = ssd.summary?.gap {
+            text += " \(Format.bytes(gap.bytes)) of that while Anemokey was closed, \(Format.day(gap.from)) to \(Format.day(gap.to))."
+        }
+        return text
+    }
+
+    private func chart(_ bars: [Bar], alert: UInt64) -> some View {
+        let peak = Double(bars.map(\.bytes).max() ?? 0)
+        let top = max(peak, 1)
+        return Canvas { ctx, size in
+            let step = size.width / 14
+            for (i, b) in bars.enumerated() {
+                let h = max(1.5, CGFloat(Double(b.bytes) / top) * size.height)
+                let rect = CGRect(x: CGFloat(14 - bars.count + i) * step, y: size.height - h, width: step - 2, height: h)
+                let shape = Path(roundedRect: rect, cornerRadii: .init(topLeading: 2, topTrailing: 2))
+                let color = b.bytes > alert ? Ink.warning : Ink.ssd
+                /* Today is solid, earlier days lighter, partly counted days lightest. */
+                ctx.fill(shape, with: .color(color.opacity(i == bars.count - 1 ? 1 : (b.partial ? 0.22 : 0.45))))
+            }
+            if Double(alert) <= top {
+                let y = size.height - CGFloat(Double(alert) / top) * size.height
+                ctx.stroke(Path { $0.move(to: CGPoint(x: 0, y: y)); $0.addLine(to: CGPoint(x: size.width, y: y)) },
+                           with: .color(.secondary), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            }
+        }
+        .frame(width: 126, height: 28)
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            guard case .active(let p) = phase else { hoveredDay = nil; return }
+            hoveredDay = Int(p.x / 9) - (14 - bars.count)
+        }
+        .accessibilityElement()
+        .accessibilityLabel("SSD writes by day")
+        .accessibilityValue(bars.map { "\($0.label) \(Format.bytes($0.bytes))" }.joined(separator: ", "))
+    }
+}
+
+private struct Notice: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font(.system(size: 10))
+            .foregroundStyle(Ink.warning)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct PopoverView: View {
+    @ObservedObject var model: MonitorModel
+    @State private var secondsAgo: Int?
+
+    var body: some View {
+        let vs = model.viewState
+
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 7) {
+                header(vs)
+                PowerChart(history: vs.history, secondsAgo: $secondsAgo)
+                table(vs)
+            }
+            Ink.hairline.frame(height: 1)
+            appList(vs.apps.busiest)
+            Ink.hairline.frame(height: 1)
+            SSDSection(ssd: vs.ssd, topWriter: vs.apps.topWriter)
+            Ink.hairline.frame(height: 1)
+            controls(vs)
+            footer(vs)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .frame(width: 296)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /* The second under the pointer, or nil for live values. */
+    private func pointed(_ vs: TelemetryViewState) -> HistorySample? {
+        guard let ago = secondsAgo, ago < vs.history.count else { return nil }
+        return vs.history[vs.history.count - 1 - ago]
+    }
+
+    private func header(_ vs: TelemetryViewState) -> some View {
+        let past = pointed(vs)
+        let total = past.map(\.totalW) ?? vs.totalPowerW
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .lastTextBaseline, spacing: 4) {
+                Text(total.map { String(format: "%.0f", $0) } ?? Format.missing)
+                    .font(.system(size: 32, weight: .medium))
+                    .foregroundStyle(vs.lowPowerMode && past == nil ? Ink.lowPower : .primary)
+                Text("watts").font(.system(size: 12)).foregroundStyle(.secondary)
+                Spacer()
+                if past != nil {
+                    Text(secondsAgo == 0 ? "Now" : "\(secondsAgo ?? 0) s ago")
+                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                } else {
+                    Grid(alignment: .trailing, horizontalSpacing: 7, verticalSpacing: 1) {
+                        GridRow {
+                            Text("Hottest point").foregroundStyle(.secondary)
+                            Text(Format.degrees(vs.diePeakTempC))
+                        }
+                        GridRow {
+                            Text("Palm rest").foregroundStyle(.secondary)
+                            Text(Format.degrees(vs.palmTempC))
+                        }
+                        GridRow {
+                            Text("Fans, rpm").foregroundStyle(.secondary)
+                            Text(fanSpeeds(vs))
+                        }
+                    }
+                    .font(.system(size: 11)).monospacedDigit()
+                }
+            }
+            if vs.diePeakTempC == nil && !vs.history.isEmpty {
+                Notice("The temperature sensors aren't responding. Trying again every 30 seconds.")
+            }
+            if vs.lowPowerMode {
+                Text("Low Power Mode is on, so readings run lower.")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+            if vs.thermalLevel > 0 {
+                Notice(vs.thermalLevel == 1 ? "macOS reports mild heat pressure." : "macOS is slowing this Mac to cool it down.")
+            }
+        }
+    }
+
+    private func table(_ vs: TelemetryViewState) -> some View {
+        let past = pointed(vs)
+        let live = past == nil
+        return VStack(spacing: 3) {
+            row(Ink.cpu, "CPU", load: Format.percent(vs.cpuPct), temp: Format.degrees(vs.cpuTempC),
+                power: Format.roughWatts(live ? vs.cpuPowerW : past?.cpuW), live: live)
+                .help("CPU watts are an estimate. macOS's counter for it is not reliable on this chip.")
+            row(Ink.gpu, "GPU", load: Format.percent(vs.gpuPct), temp: Format.degrees(vs.gpuTempC),
+                power: Format.watts(live ? vs.gpuPowerW : past?.gpuW), live: live)
+            row(Ink.memory, "Memory",
+                load: vs.memUsedGb.map { String(format: "%.0f of %.0f GB", $0, vs.memTotalGb) } ?? Format.missing, temp: nil,
+                power: Format.watts(live ? vs.dramPowerW : past?.memoryW), live: live)
+            HStack {
+                Text(vs.swapBytes.map { $0 < 50_000_000 ? "No swap in use" : "\(Format.bytes($0)) swapped to SSD" } ?? "Swap unavailable")
+                Spacer()
+                Text(vs.memBwGbs.map { String(format: "moving ~%.0f GB/s", $0) } ?? "")
+            }
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .opacity(live ? 1 : 0.4)
+            .padding(.leading, 14)
+            .padding(.top, -2)
+            row(Ink.rest, "Rest of the Mac", load: nil, temp: nil,
+                power: Format.roughWatts((live ? vs.history.last : past)?.restW), live: live)
+                .help("Display, SSD, wireless, and power conversion: the total minus the rows above.")
+        }
+        .font(.system(size: 12))
+        .monospacedDigit()
+    }
+
+    /* Always four rows, so the popover does not change height as the list fills in. */
+    private func appList(_ apps: [AppUse]) -> some View {
+        VStack(spacing: 2) {
+            appRow("Busiest apps", cpu: "CPU", memory: "Memory")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            ForEach(0..<4, id: \.self) { i in
+                if i < apps.count {
+                    appRow(apps[i].name, cpu: String(format: "%.1f%%", apps[i].cpuPct), memory: Format.bytes(apps[i].memoryBytes))
+                } else {
+                    appRow(apps.isEmpty && i == 0 ? "Measuring…" : " ", cpu: "", memory: "")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .monospacedDigit()
+        .help("Your own apps, with helper processes added together. CPU is a share of the whole Mac.")
+    }
+
+    private func appRow(_ name: String, cpu: String, memory: String) -> some View {
+        HStack(spacing: 0) {
+            Text(name).truncationMode(.middle)
+            Spacer(minLength: 8)
+            Text(cpu).frame(width: 50, alignment: .trailing)
+            Text(memory).frame(width: 54, alignment: .trailing)
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func fanSpeeds(_ vs: TelemetryViewState) -> String {
+        let speeds = [vs.fan0Rpm, vs.fan1Rpm].compactMap { $0 }.map { Int($0.rounded()).formatted() }
+        return speeds.isEmpty ? Format.missing : speeds.joined(separator: " / ")
+    }
+
+    private func row(_ color: Color, _ name: String, load: String?, temp: String?, power: String, live: Bool) -> some View {
+        HStack(spacing: 0) {
+            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 8, height: 8).padding(.trailing, 6)
+            Text(name)
+            Spacer(minLength: 8)
+            Group {
+                if let load { Text(load) }
+                /* Memory has no temperature sensor; its wider load figure uses that column. */
+                if let temp { Text(temp).frame(width: 38, alignment: .trailing) }
+            }
+            .foregroundStyle(.secondary)
+            .opacity(live ? 1 : 0.4)   // only watts are kept in the history
+            Text(power).frame(width: 54, alignment: .trailing)
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func controls(_ vs: TelemetryViewState) -> some View {
+        if vs.daemonConnected {
+            VStack(alignment: .leading, spacing: 7) {
+                controlLabel("GPU limit", detail: model.gpuCapEnabled ? "\(Int(model.gpuSliderWatts.rounded())) W" : nil)
+                Picker("GPU limit", selection: Binding(get: { model.gpuChoice }, set: { model.chooseGpu($0) })) {
+                    ForEach(kPresets) { Text($0.title).tag($0.id) }
+                    Text("Custom").tag(MonitorModel.customGpuChoice)
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .labelsHidden()
+                .padding(.top, -3)
+                if model.gpuChoice == MonitorModel.customGpuChoice {
+                    Slider(value: $model.gpuSliderWatts, in: 5...95) { editing in
+                        model.isEditingGpuSlider = editing
+                        if !editing { model.commitControls() }
+                    }
+                    .controlSize(.small)
+                    .accessibilityLabel("GPU limit in watts")
+                }
+                if let average = vs.gpuOverLimitAverageW {
+                    Notice("Limit not holding: the GPU has averaged \(Int(average.rounded())) W for 10 seconds.")
+                }
+
+                HStack(spacing: 10) {
+                    controlLabel("Fans", detail: model.fanHoldEnabled ? "\(model.roundedFanTargetRpm.formatted()) rpm" : nil)
+                    Picker("Fans", selection: Binding(get: { model.fanHoldEnabled }, set: { model.chooseFanManual($0) })) {
+                        Text("Auto").tag(false)
+                        Text("Manual").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .fixedSize()
+                    .disabled(!vs.hasValidFanRange)
+                }
+                if model.fanHoldEnabled && vs.hasValidFanRange {
+                    Slider(value: $model.fanSliderRpm, in: vs.fanMinRpm...vs.fanMaxRpm) { editing in
+                        model.isEditingFanSlider = editing
+                        if !editing {
+                            model.fanSliderRpm = Double(model.roundedFanTargetRpm)
+                            model.commitControls()
+                        }
+                    }
+                    .controlSize(.small)
+                    .accessibilityLabel("Fan speed in rpm")
+                    if vs.thermalOverride {
+                        Notice("The chip is hot, so macOS has the fans. Your speed returns once macOS wants less.")
+                    } else {
+                        Text("If the chip runs hot and macOS wants more, it takes over.")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } else if !vs.daemonBusy {
+            Button(model.isUnlocking ? "Waiting for Touch ID or password…" : "Unlock fan and GPU controls") {
+                model.requestSessionUnlock()
+            }
+            .controlSize(.regular)
+            .frame(maxWidth: .infinity)
+            .disabled(model.isUnlocking)
+        }
+    }
+
+    private func controlLabel(_ title: String, detail: String?) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            if let detail { Text(detail).monospacedDigit().foregroundStyle(.secondary) }
+        }
+        .font(.system(size: 12))
+    }
+
+    private func footer(_ vs: TelemetryViewState) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if !model.statusNote.isEmpty { Notice(model.statusNote) }
+            HStack {
+                if vs.daemonConnected && (model.gpuCapEnabled || model.fanHoldEnabled) {
+                    Button("Reset to Auto") { model.resetToAuto() }.controlSize(.small)
+                }
+                Spacer()
+                Button("Quit Anemokey") { NSApp.terminate(nil) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
