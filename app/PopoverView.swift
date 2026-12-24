@@ -164,10 +164,19 @@ private struct SSDSection: View {
             if let s = ssd.summary, s.isOverAlert {
                 Notice("More than your \(Format.bytes(s.alertBytes)) alert level for one day.")
             }
-            Text(footnote)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            /* The writer comes and goes every few seconds. It has a line of its own that is always
+               there, so nothing below it moves. */
+            VStack(alignment: .leading, spacing: 1) {
+                Text(activity).lineLimit(1).truncationMode(.middle)
+                Text(lifetime).lineLimit(1)
+                if let gap = ssd.summary?.gap {
+                    Text("\(Format.bytes(gap.bytes)) of that while Anemokey was closed, \(Format.day(gap.from)) to \(Format.day(gap.to)).")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .font(.system(size: 10))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
         }
     }
 
@@ -196,19 +205,20 @@ private struct SSDSection: View {
         return ssd.summary.map { Format.bytes($0.todayBytes) } ?? Format.missing
     }
 
-    private var footnote: String {
+    /* Until there is a full day to chart, the write speed has its own figure above. */
+    private var activity: String {
+        let writer = topWriter.map { "\($0.name), \(Format.rate($0.writeRate))" }
+        if let s = ssd.summary, !s.days.isEmpty {
+            return "Writing \(Format.rate(ssd.writeRate)) now." + (writer.map { " Most by \($0)." } ?? "")
+        }
+        return writer.map { "Most by \($0)." } ?? "No app is writing much right now."
+    }
+
+    private var lifetime: String {
         guard let life = ssd.lifetimeBytes, let used = ssd.percentUsed else {
-            return "The SSD isn't reporting its counters. Checking again every minute."
+            return "SSD counters not responding. Retrying every minute."
         }
-        var text = ""
-        if let s = ssd.summary, !s.days.isEmpty { text = "Writing \(Format.rate(ssd.writeRate)) now. " }
-        if let w = topWriter { text += "\(w.name) is writing the most, \(Format.rate(w.writeRate)). " }
-        text += "\(used)% of rated life used, \(Format.bytes(life)) in total"
-        text += ssd.tempC.map { ", \($0)°." } ?? "."
-        if let gap = ssd.summary?.gap {
-            text += " \(Format.bytes(gap.bytes)) of that while Anemokey was closed, \(Format.day(gap.from)) to \(Format.day(gap.to))."
-        }
-        return text
+        return "\(used)% of rated life used, \(Format.bytes(life)) in total" + (ssd.tempC.map { ", \($0)°." } ?? ".")
     }
 
     private func chart(_ bars: [Bar], alert: UInt64) -> some View {
