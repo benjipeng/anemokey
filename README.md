@@ -5,16 +5,19 @@ Native M5 Max (`Mac17,7`, macOS 27) thermal plateau controller and telemetry men
 Combines three hardware interfaces without kernel extensions, without disabling SIP, and without requiring any permanent background daemon:
 - **Apple SMC (`AppleSMCKeysEndpoint`)**: fan control (`F0md`/`F1md`, `F0Tg`/`F1Tg`), die/palm temperatures (`Tp*`, `Tg*`, `Ts0P`/`Ts1P`), and total/SoC/GPU-SRAM/DRAM power (`PSTR`, `PHPC`, `PS2b`, `PZD1`).
 - **Apple GPU (`AGXAcceleratorG17X`)**: live `FilteredGPUPower`, `MaxGPUAbsolutePower`, and hard wattage plateau via `IORegistryEntrySetCFProperties` (`SetMaxGPUAbsolutePower` + `AbsoluteTarget`).
-- **IOReport (`libIOReport.dylib`) & Mach**: unprivileged CPU/GPU/ANE utilization, memory usage & AMCC bandwidth (`PMP0`), and CPU cluster power.
+- **IOReport (`libIOReport.dylib`) & Mach**: unprivileged CPU/GPU/ANE utilization, memory usage & AMCC bandwidth (`PMP0`), CPU cluster power, and the chip energy counters of `AppleCLPC`.
 
 - **NVMe SMART (`NVMeSMARTLib.plugin`)**: the SSD's own lifetime write counter and wear estimate, read without root.
 
 ## Reading the Numbers
 
 - A value that cannot be measured shows as `–` in the app and `null` in `--json`, never as zero. Failed sensors are retried every 30 seconds.
-- **CPU watts** are good to about 1 W, so they show without decimals. Checked against `powermetrics` on an M5 Max (macOS 27.3.1) from idle to all cores busy, with Low Power Mode on and off. The least certain case is a CPU held at its lowest clock while the GPU uses the power budget: it read 2.7 W where `powermetrics` had shown 3.7 W. "Data movement, other" is the total minus the measured parts, so it inherits that error.
-- **GPU watts understate model runs.** In Low Power Mode, a GPU doing pure arithmetic left about 2 W unexplained, but matrix multiplication left about 10 W, all of it in "Data movement, other". The neural accelerators are not the cause: the same MLX product left 10.6 W with them off and 10.5 W with them on, at twice the speed. The likely cause is moving data through caches and memory; no single sensor isolates it. Judge a job by total watts minus idle.
-- **Screen watts** (SMC `PDBR`) cover the built-in backlight only. Going from full to minimum brightness moved the key by 4.4 W and the whole-Mac total by 4.75 W, so it reads about 8% low; the difference lands in the last row. The backlight dims by zone, so a white page draws more than a dark one at the same brightness.
+- **CPU watts** are good to about 1 W, so they show without decimals. Checked against `powermetrics` on an M5 Max (macOS 27.3.1) from idle to all cores busy, with Low Power Mode on and off. The least certain case is a CPU held at its lowest clock while the GPU uses the power budget: it read 2.7 W where `powermetrics` had shown 3.7 W.
+- **GPU and cache watts are macOS estimates**, and how far off they are depends on the work. We ran two GPU jobs that do the same kind of arithmetic and barely touch memory. macOS put the GPU at about 16.5 W in both, but the whole Mac drew 20 W in one and 25 W in the other. Use total watts minus idle to judge a job.
+- **Memory watts** (SMC `PZD1`) match the macOS power controller's own DRAM counter to within about 0.2 W under steady load. The two probably share a source, so treat this one as an estimate too.
+- **Caches, memory controller** is what the power controller (`AppleCLPC`) counts for the chip beyond the CPU, GPU, Neural Engine, and memory. Matrix multiplication in MLX raises it from about 1 W to about 4 W. Apple doesn't document these counters, and the IDs we use were checked on macOS 27.3.1. If an update changes them, the row should show `–` and its watts move to "Not itemized".
+- **Not itemized** is the total minus every other row: the logic board, wireless, power conversion, and whatever the estimates miss. In Low Power Mode it was 2 to 4 W at idle, 5 to 8 W with MLX keeping the GPU busy, and about 1 W while the CPU copied memory. That last figure is lower than idle, so the estimates can also run high.
+- **Screen watts** (SMC `PDBR`) cover the built-in backlight only. Going from full to minimum brightness moved the key by 4.4 W and the whole-Mac total by 4.75 W, so it reads about 8% low, and the difference lands in "Not itemized". The backlight dims by zone, so a white page draws more than a dark one at the same brightness.
 - **SSD watts** (SMC `PHCR` + `PH0R`) were identified by alternating uncached reads with rest: together they went from 0.1 W to 4.0 W at about 11 GB/s, while the whole-Mac total rose by 4.7 W. Not checked under heavy writes.
 - **The GPU limit** is an average, not a ceiling: single seconds can overshoot. The popover warns only when the 10 second average exceeds the limit by more than 10% (at least 1 W). macOS sometimes moves the ceiling by itself; each time, a `gpu_limit_context` line in `~/Library/Logs/Anemokey/anemokey.log` records what the Mac was doing.
 - **Busiest apps** covers your own processes, with helpers added together. CPU is a share of the whole Mac. Processes that start and finish between two samples (2 s) are missed.
@@ -42,7 +45,7 @@ Combines three hardware interfaces without kernel extensions, without disabling 
 
 ```bash
 make
-make test    # SSD daily totals and fan handover logic
+make test    # SSD daily totals, fan handover, and chip energy logic
 open build/Anemokey.app
 ```
 

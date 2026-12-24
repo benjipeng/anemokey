@@ -326,6 +326,7 @@ int anemokey_probe_json(void) {
     json_num("mem_total_gb", t.mem_total_gb, 0);
     json_num("mem_bw_gbs", t.mem_bw_gbs, 1);
     json_num("dram_w", t.dram_power_w, 2);
+    json_num("caches_w", t.caches_power_w, 2);
     json_num("ane_bw_gbs", t.ane_bw_gbs, 2);
     json_num("soc_w", t.soc_power_w, 2);
     json_num("screen_w", t.screen_power_w, 2);

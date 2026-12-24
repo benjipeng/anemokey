@@ -29,6 +29,7 @@ typedef struct {
     double mem_total_gb;
     double mem_bw_gbs;
     double dram_power_w;
+    double caches_power_w; /* macOS estimate: caches, memory controller, links. See chip_energy.h. */
     double ane_bw_gbs;
 
     /* System Power & Thermals */

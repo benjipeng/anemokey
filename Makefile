@@ -3,8 +3,8 @@ SWIFTC ?= swiftc
 CFLAGS ?= -std=c11 -fblocks -Wall -Wextra -Werror -O2
 LDFLAGS ?= -framework IOKit -framework CoreFoundation -lIOReport
 
-COMMON_SRCS = src/smc.c src/gpu.c src/sensors.c
-COMMON_HDRS = src/smc.h src/gpu.h src/sensors.h
+COMMON_SRCS = src/smc.c src/gpu.c src/chip_energy.c src/sensors.c
+COMMON_HDRS = src/smc.h src/gpu.h src/chip_energy.h src/sensors.h
 CLI_SRCS = src/main.c src/probe.c src/hold.c src/ssd.c $(COMMON_SRCS)
 DAEMON_SRCS = src/daemon.c src/daemon_log.c src/fan_policy.c $(COMMON_SRCS)
 APP_SWIFT_SRCS = app/AnemokeyApp.swift app/PopoverView.swift app/SSDTracker.swift app/AppUsage.swift app/GpuLimitWatch.swift app/EventLogger.swift
@@ -37,12 +37,13 @@ $(APP_BIN): $(APP_SWIFT_SRCS) app/Anemokey-Bridging-Header.h app/Info.plist app/
 	mkdir -p build/obj build/Anemokey.app/Contents/MacOS build/Anemokey.app/Contents/Resources
 	$(CC) $(CFLAGS) -c src/smc.c -o build/obj/smc.o
 	$(CC) $(CFLAGS) -c src/gpu.c -o build/obj/gpu.o
+	$(CC) $(CFLAGS) -c src/chip_energy.c -o build/obj/chip_energy.o
 	$(CC) $(CFLAGS) -c src/sensors.c -o build/obj/sensors.o
 	$(CC) $(CFLAGS) -c src/ssd.c -o build/obj/ssd.o
 	$(SWIFTC) -O -parse-as-library \
 		-import-objc-header app/Anemokey-Bridging-Header.h \
 		$(APP_SWIFT_SRCS) \
-		build/obj/smc.o build/obj/gpu.o build/obj/sensors.o build/obj/ssd.o \
+		build/obj/smc.o build/obj/gpu.o build/obj/chip_energy.o build/obj/sensors.o build/obj/ssd.o \
 		-framework AppKit -framework SwiftUI -framework IOKit -framework CoreFoundation -lIOReport \
 		-o $@.tmp
 	mv -f $@.tmp $@
@@ -65,9 +66,14 @@ build/fan-policy-tests: src/fan_policy.c src/fan_policy.h tests/fan_policy_tests
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ src/fan_policy.c tests/fan_policy_tests.c
 
-test: build/app-logic-tests build/fan-policy-tests
+build/chip-energy-tests: src/chip_energy.c src/chip_energy.h tests/chip_energy_tests.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ src/chip_energy.c tests/chip_energy_tests.c $(LDFLAGS)
+
+test: build/app-logic-tests build/fan-policy-tests build/chip-energy-tests
 	./build/app-logic-tests
 	./build/fan-policy-tests
+	./build/chip-energy-tests
 
 clean:
 	rm -rf build

@@ -1,5 +1,6 @@
 #include "sensors.h"
 
+#include "chip_energy.h"
 #include "gpu.h"
 #include "smc.h"
 
@@ -51,6 +52,7 @@ static const double kPmpNominalHz = 4395.0;
 struct AnemokeySensors {
     io_connect_t smc_conn;
     io_service_t agx_svc;
+    ChipEnergy *chip_energy;
 
     /* Set when something that exists could not be read; retried every kDiscoveryRetryNs. */
     int smc_only;
@@ -491,7 +493,8 @@ static void retry_discovery_if_needed(AnemokeySensors *s) {
     int smc_bad = s->smc_conn == 0 || s->smc_incomplete || s->smc_stale;
     int gpu_bad = !s->smc_only && s->agx_svc == 0;
     int ior_bad = !s->smc_only && s->ior_sub == NULL;
-    if (!smc_bad && !gpu_bad && !ior_bad) {
+    int chip_bad = !s->smc_only && s->chip_energy == NULL;
+    if (!smc_bad && !gpu_bad && !ior_bad && !chip_bad) {
         return;
     }
     uint64_t t = now_ns();
@@ -516,6 +519,7 @@ static void retry_discovery_if_needed(AnemokeySensors *s) {
     }
     if (gpu_bad) open_gpu(s);
     if (ior_bad) init_ioreport(s);
+    if (chip_bad) s->chip_energy = chip_energy_open();
 }
 
 AnemokeySensors *sensors_create_smc_only(void) {
@@ -566,6 +570,7 @@ AnemokeySensors *sensors_create(void) {
 
     (void)sample_mach_cpu_pct(s);
     init_ioreport(s);
+    s->chip_energy = chip_energy_open();
     return s;
 }
 
@@ -580,6 +585,7 @@ void sensors_destroy(AnemokeySensors *s) {
     if (s->host_port != MACH_PORT_NULL) {
         mach_port_deallocate(mach_task_self(), s->host_port);
     }
+    chip_energy_close(s->chip_energy);
     gpu_close(s->agx_svc);
     smc_close(s->smc_conn);
     free(s);
@@ -630,7 +636,8 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
         .cpu_usage_pct = NAN, .cpu_temp_c = NAN, .cpu_peak_temp_c = NAN, .cpu_power_w = NAN,
         .gpu_usage_pct = NAN, .gpu_temp_c = NAN, .gpu_peak_temp_c = NAN, .gpu_power_w = NAN,
         .gpu_sram_power_w = NAN, .mem_used_gb = NAN, .mem_bw_gbs = NAN, .dram_power_w = NAN,
-        .ane_bw_gbs = NAN, .total_power_w = NAN, .soc_power_w = NAN, .screen_power_w = NAN, .ssd_power_w = NAN, .palm_temp_c = NAN,
+        .caches_power_w = NAN, .ane_bw_gbs = NAN, .total_power_w = NAN, .soc_power_w = NAN,
+        .screen_power_w = NAN, .ssd_power_w = NAN, .palm_temp_c = NAN,
         .die_peak_temp_c = NAN, .fan_rpm = {NAN, NAN},
     };
 
@@ -765,6 +772,11 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
         out->gpu_stock_mw = s->gpu_stock_mw;
         out->gpu_is_capped = 0;
         if (gs.device_util_pct >= 0) out->gpu_usage_pct = (double)gs.device_util_pct;
+    }
+
+    ChipPower chip;
+    if (chip_energy_read(s->chip_energy, &chip)) {
+        out->caches_power_w = chip_energy_caches_w(&chip, out->gpu_usage_pct, out->gpu_sram_power_w);
     }
 
     /* Time-windowed deltas (Mach CPU % + IOReport). Preserve baseline if dt < 50 ms. */

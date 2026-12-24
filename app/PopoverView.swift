@@ -3,12 +3,13 @@ import SwiftUI
 
 /* The popover answers one question first: where are the watts going? One stacked chart shows it
    over time, and the table under it is also the chart's legend, in the same top-to-bottom order.
-   Colours follow the app icon's blue, amber, and teal, plus pink for the screen and violet for the SSD. Colours used for
-   text are deeper. */
+   Colours follow the app icon's blue, amber, and teal, plus gold for the caches, pink for the
+   screen, and violet for the SSD. Colours used for text are deeper. */
 enum Ink {
     static let cpu = adaptive(0x2388F2, 0x3F9BFF)
     static let gpu = adaptive(0xFF8330, 0xF0762A)
     static let memory = adaptive(0x00B796, 0x0FB392)
+    static let caches = adaptive(0xD9B310, 0xD0AC1F)
     static let screen = adaptive(0xE0559A, 0xE0609F)
     static let ssd = adaptive(0x7A5AF0, 0x9B82FF)
     static let rest = adaptive(0xDADDE1, 0x4A4E54)
@@ -92,7 +93,8 @@ private struct PowerChart: View {
                 let x = CGFloat(first + i) * step
                 let faded = secondsAgo != nil && secondsAgo != history.count - 1 - i
                 var y = size.height
-                for (watts, color) in [(rest, Ink.rest), (s.ssdW ?? 0, Ink.ssd), (s.screenW ?? 0, Ink.screen), (s.memoryW ?? 0, Ink.memory),
+                for (watts, color) in [(rest, Ink.rest), (s.ssdW ?? 0, Ink.ssd), (s.screenW ?? 0, Ink.screen),
+                                       (s.cachesW ?? 0, Ink.caches), (s.memoryW ?? 0, Ink.memory),
                                        (s.gpuW ?? 0, Ink.gpu), (s.cpuW ?? 0, Ink.cpu)] {
                     let h = CGFloat(watts) * scale
                     guard h > 0.25 else { continue }
@@ -328,10 +330,11 @@ struct PopoverView: View {
                 .help("Good to about 1 W. macOS lowers the clocks in Low Power Mode or when the GPU is busy, so the same work can draw far less.")
             row(Ink.gpu, "GPU", load: Format.percent(vs.gpuPct), temp: Format.degrees(vs.gpuTempC),
                 power: Format.watts(live ? vs.gpuPowerW : past?.gpuW), live: live)
-                .help("The GPU's own counter. Running models costs far more than this: feeding the GPU data lands in the last row. Use the total to judge a job.")
+                .help("macOS estimates this, and the estimate runs low for some kinds of work, including running models. Use the total to judge a job.")
             row(Ink.memory, "Memory",
                 load: vs.memUsedGb.map { String(format: "%.0f of %.0f GB", $0, vs.memTotalGb) } ?? Format.missing, temp: nil,
                 power: Format.watts(live ? vs.dramPowerW : past?.memoryW), live: live)
+                .help("The watts are most likely a macOS estimate. They rise with how much data moves.")
             HStack {
                 Text(vs.swapBytes.map { $0 < 50_000_000 ? "No swap in use" : "\(Format.bytes($0)) swapped to SSD" } ?? "Swap unavailable")
                 Spacer()
@@ -342,15 +345,18 @@ struct PopoverView: View {
             .opacity(live ? 1 : 0.4)
             .padding(.leading, 14)
             .padding(.top, -2)
+            row(Ink.caches, "Caches, memory controller", load: nil, temp: nil,
+                power: Format.wholeWatts(live ? vs.cachesPowerW : past?.cachesW), live: live)
+                .help("What macOS counts for moving data around the chip. Running models raises it.")
             row(Ink.screen, "Screen", load: nil, temp: nil,
                 power: Format.watts(live ? vs.screenPowerW : past?.screenW), live: live)
                 .help("The backlight of the built-in display. It rises with brightness and with how much of the screen is light.")
             row(Ink.ssd, "SSD", load: nil, temp: nil,
                 power: Format.watts(live ? vs.ssdPowerW : past?.ssdW), live: live)
                 .help("Close to zero when idle, about 4 W at full speed.")
-            row(Ink.rest, "Data movement, other", load: nil, temp: nil,
+            row(Ink.rest, "Not itemized", load: nil, temp: nil,
                 power: Format.wholeWatts((live ? vs.history.last : past)?.restW), live: live)
-                .help("The total minus the rows above. It grows by up to about 8 W when the GPU works through data, most likely in caches and memory traffic. The rest is wireless and power conversion.")
+                .help("The total minus the rows above. It covers the logic board, wireless, and power conversion, plus whatever macOS leaves out when it estimates the chip. Expect a few watts at idle and up to about 8 W when the GPU is busy.")
         }
         .font(.system(size: 12))
         .monospacedDigit()
