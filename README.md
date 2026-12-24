@@ -1,75 +1,120 @@
-# Anemokey
+# Anemokey: power monitor, fan control, and GPU power limit for the M5 Max MacBook Pro
 
-Native M5 Max (`Mac17,7`, macOS 27) thermal plateau controller and telemetry menu bar app.
+Anemokey is a native macOS menu bar app for Apple silicon. It shows where a MacBook Pro's power goes, sets the fan speed, limits the GPU's power, and tracks SSD wear. It was made for long local AI jobs, such as running models with MLX, where heat, watts, and SSD writes add up.
 
-Combines three hardware interfaces without kernel extensions, without disabling SIP, and without requiring any permanent background daemon:
-- **Apple SMC (`AppleSMCKeysEndpoint`)**: fan control (`F0md`/`F1md`, `F0Tg`/`F1Tg`), die/palm temperatures (`Tp*`, `Tg*`, `Ts0P`/`Ts1P`), and total/SoC/GPU-SRAM/DRAM power (`PSTR`, `PHPC`, `PS2b`, `PZD1`).
-- **Apple GPU (`AGXAcceleratorG17X`)**: live `FilteredGPUPower`, `MaxGPUAbsolutePower`, and hard wattage plateau via `IORegistryEntrySetCFProperties` (`SetMaxGPUAbsolutePower` + `AbsoluteTarget`).
-- **IOReport (`libIOReport.dylib`) & Mach**: unprivileged CPU/GPU/ANE utilization, memory usage & AMCC bandwidth (`PMP0`), CPU cluster power, and the chip energy counters of `AppleCLPC`.
+It is a personal tool, built and checked on one machine: an M5 Max MacBook Pro (`Mac17,7`) running macOS 27.3.1. It reads undocumented Apple interfaces, so other Macs will need changes, and a macOS update can break parts of it. It needs no kernel extension and works with System Integrity Protection on.
 
-- **NVMe SMART (`NVMeSMARTLib.plugin`)**: the SSD's own lifetime write counter and wear estimate, read without root.
+## What it does
 
-## Reading the Numbers
+- **Menu bar:** total watts above a small plot of the last 40 seconds, with CPU load rising above the line and GPU load falling below it.
+- **Power:** total watts split into CPU, GPU, memory, caches, screen, SSD, and everything else, with a chart of the last 90 seconds.
+- **Apps:** the six busiest, with CPU, GPU, memory, and process ID. Hover for the full command, or right-click to quit.
+- **SSD wear:** how much was written each day, the share of rated life used, and a warning on unusually heavy days.
+- **Controls:** a GPU power limit and a manual fan speed. Both go back to automatic when you quit.
 
-- A value that cannot be measured shows as `–` in the app and `null` in `--json`, never as zero. Failed sensors are retried every 30 seconds.
-- **CPU watts** are good to about 1 W, so they show without decimals. Checked against `powermetrics` on an M5 Max (macOS 27.3.1) from idle to all cores busy, with Low Power Mode on and off. The least certain case is a CPU held at its lowest clock while the GPU uses the power budget: it read 2.7 W where `powermetrics` had shown 3.7 W.
-- **GPU and cache watts are macOS estimates**, and how far off they are depends on the work. We ran two GPU jobs that do the same kind of arithmetic and barely touch memory. macOS put the GPU at about 16.5 W in both, but the whole Mac drew 20 W in one and 25 W in the other. Use total watts minus idle to judge a job.
-- **Memory watts** (SMC `PZD1`) match the macOS power controller's own DRAM counter to within about 0.2 W under steady load. The two probably share a source, so treat this one as an estimate too.
-- **Caches** also covers the memory controller and the links between them. It is what the power controller (`AppleCLPC`) counts for the chip beyond the CPU, GPU, Neural Engine, and memory. Matrix multiplication in MLX raises it from about 1 W to about 4 W. Apple doesn't document these counters, and the IDs we use were checked on macOS 27.3.1. If an update changes them, the row should show `–` and its watts move to "Other".
-- **Other** is the total minus everything else: the logic board, wireless, power conversion, and whatever the estimates miss. In Low Power Mode it was 2 to 4 W at idle, 5 to 8 W with MLX keeping the GPU busy, and about 1 W while the CPU copied memory. That last figure is lower than idle, so the estimates can also run high.
-- **Screen watts** (SMC `PDBR`) cover the built-in backlight only. Going from full to minimum brightness moved the key by 4.4 W and the whole-Mac total by 4.75 W, so it reads about 8% low, and the difference lands in "Other". The backlight dims by zone, so a white page draws more than a dark one at the same brightness.
-- **SSD watts** (SMC `PHCR` + `PH0R`) were identified by alternating uncached reads with rest: together they went from 0.1 W to 4.0 W at about 11 GB/s, while the whole-Mac total rose by 4.7 W. Not checked under heavy writes.
-- **The GPU limit** is an average, not a ceiling: single seconds can overshoot. The popover warns only when the 10 second average exceeds the limit by more than 10% (at least 1 W). macOS sometimes moves the ceiling by itself; at most once a minute, a `gpu_limit_context` line in `~/Library/Logs/Anemokey/anemokey.log` records what the Mac was doing.
-- **The Memory row** shows swap, current bandwidth (reads plus writes, possibly 10 to 20% low), and memory in use.
-- **The power chart** has a log scale that starts at 1 W, so idle and a burst in the same minute are both readable. Its top is the first of 10, 20, 50, 100, 200, or 500 W that holds the highest reading of the last 90 seconds. Only the height of a bar is logarithmic. The colours inside it show each part's plain share of the total.
-- **Open in window** moves the popover's content into a window that you can place anywhere. While it is open, clicking the menu bar item brings it forward. A window that is fully covered updates no more than a closed popover. The window is clear glass over a backing layer. By calculation, small text keeps a contrast of at least 4.5:1 even with pure white or black behind it.
-- **Busiest apps** covers your own processes, with an app's helpers added together, ranked by CPU plus GPU share. Click a column title to sort by that column, and "Busiest apps" to go back. CPU is a share of the whole Mac, and GPU is the share of the time that the app kept it busy. The number after the name is a process ID you can select and copy: the main process of an app, or the busiest copy of a command-line tool. Hover a row for the full command, which is never logged. The list holds still while the pointer is on it. Right-click a row to quit: an app is asked to quit as from the Dock, and a command-line tool gets a terminate signal for the listed process only. Force Quit asks first. Processes that start and finish between two samples (2 s) are missed.
-- **SSD writes** come from the drive's counter, so writes made while Anemokey is closed still count. If that stretch crosses midnight it is reported separately, because it cannot be split by day.
-- The menu bar shows total watts and the last 40 seconds of load: CPU rises above the line, GPU falls below it. Each half is green below 50%, orange from 50%, and pink from 80%, averaged over 5 seconds. Hover for the percentages.
-- Total watts turn yellow while Low Power Mode is on, because it lowers every power reading. In the menu bar, blue (a GPU limit or fan speed is held) takes precedence.
-- The menu bar shows `SSD!` when one day's writes pass 500 GB or three times your median day, whichever is higher. The median needs seven fully counted days. Opening the popover clears the flag for that day.
-- With the display off, the app reads every 10 seconds instead of every second and stops drawing. The helper reads temperatures only while you hold the fans.
-- Anemokey keeps its own writes small: the SSD history is one file of a few KB, saved at most hourly, at midnight, and on quit; the event log is capped at 768 KB.
+**Open in window** turns the popover into a window you can keep on screen.
 
-## Zero-Install Session Mode (Default)
+## Getting started
 
-`build/Anemokey.app` is self-contained and bundles its session helper (`Contents/MacOS/anemokeyd`):
-- Opening `Anemokey.app` prompts **once** via macOS native Touch ID (when `/etc/pam.d/sudo_local` enables `pam_tid.so`) or password fallback to launch a session-only helper with `--uid <uid> --watch-pid <app_pid>`.
-  To enable Touch ID for `sudo` (survives macOS updates):
-  ```bash
-  sed 's/^#auth/auth/' /etc/pam.d/sudo_local.template | sudo tee /etc/pam.d/sudo_local
-  ```
-- No `/Library/LaunchDaemons` plist, no `/etc/sudoers.d` rule, and no background process left behind after quitting.
-- While open, the GPU limit (`Auto`, `7 W`, `12 W`, `25 W`, `Custom`) and the independent `Fans` control (`Auto`, `Manual`) talk over `/var/run/dev.ac.anemokeyd/sock` (`<uid>:wheel 0600` + `getpeereid()` check) with zero further prompts. Changing GPU cap presets never modifies active fan settings. `Manual` starts from the last fan speed you set, or 4,000 rpm the first time.
-- **Automatic cleanup & safety**: on `Quit`, crash, or `SIGKILL`, both socket EOF and `kqueue(EVFILT_PROC, NOTE_EXIT)` immediately restore automatic fans (`F*md=0`) and uncapped GPU (`AbsoluteTarget=-1000`), delete the socket directory, and exit the helper. Pre-sleep restore (`IORegisterForSystemPower`) and a fan handover policy: when the hottest die sensor averages `>= 100°C` over about 10 s, the fans go to macOS. If macOS wants more than your speed it keeps them, and your speed returns as soon as it wants less, so Anemokey never picks a speed of its own. Both run throughout the session.
-- Canceling the launch prompt keeps `Anemokey.app` running in read-only telemetry mode with an `Unlock fan and GPU controls` button in the popover.
-
-## Build & Run
+Building needs Xcode or its command line tools.
 
 ```bash
 make
-make test    # SSD daily totals, fan handover, and chip energy logic
 open build/Anemokey.app
 ```
 
-### CLI Tools
+At launch the app asks for Touch ID or your password once, because changing the fans and the GPU limit needs root. If you cancel, everything except the controls still works, and **Unlock fan and GPU controls** asks again later.
+
+To use Touch ID for this, turn it on for `sudo` once. The setting survives macOS updates.
 
 ```bash
-./build/anemokey                                    # Unprivileged SMC + AGX probe
-./build/anemokey --json                             # Unprivileged live telemetry JSON snapshot
-sudo ./build/anemokey --gpu-watts 45                # Foreground GPU plateau hold (Ctrl-C restores)
-sudo ./build/anemokey --gpu-watts 45 --rpm 4000     # Foreground GPU + fan hold (Ctrl-C restores)
+sed 's/^#auth/auth/' /etc/pam.d/sudo_local.template | sudo tee /etc/pam.d/sudo_local
 ```
 
-A CLI fan hold has no heat protection: it keeps the speed you gave until Ctrl-C, however hot the chip gets. In the app, the helper hands the fans to macOS instead.
+## Which numbers to trust
 
-*(CLI `--rpm` / `--gpu-watts` holds refuse to run while `anemokeyd` holds `/var/run/dev.ac.anemokeyd/lock`, so they cannot clobber an active app session. Note that zero-install session mode elevates `Contents/MacOS/anemokeyd` inside the app bundle; keep `Anemokey.app` in a trusted directory or use optional LaunchDaemon mode if you require a root-owned helper path.)*
+Compare jobs by **total watts minus idle**. The rows below the total show roughly where the power goes, and several of them are estimates.
 
-### Optional Permanent LaunchDaemon Mode
+| Reading | Source | How good it is |
+|---|---|---|
+| Total | sensor | The best one here, though never compared with a power meter. Excludes battery charging. |
+| Screen | sensor | About 8% low. Built-in display only. |
+| SSD | sensor | Followed the total in read tests. Not checked under heavy writes. |
+| CPU | macOS estimate | Usually within 1 W of `powermetrics`, which is also an estimate. |
+| GPU | macOS estimate | Can be several watts off. Two test jobs both read about 16.5 W while the whole Mac drew 20 W in one and 25 W in the other. |
+| Memory | probably an estimate | Rises and falls with traffic. The absolute value is unconfirmed. |
+| Caches | macOS estimate | Covers the memory controller too. About 1 W at idle and 4 W in matrix multiplication. |
+| Other | total minus the rest | The logic board, wireless, power conversion, and every error above. |
 
-If you ever prefer zero auth prompts across restarts instead of one-time launch authentication:
+Memory in use, SSD bytes written, and fan speeds matched independent checks closely. Memory bandwidth is approximate and may read 10 to 20% low.
+
+A value that can't be read shows as `–`, never as zero, and the app keeps trying to read it.
+
+A few more things help when reading the display:
+
+- **Chart:** the height of a bar is on a log scale, and the top of the scale follows the highest reading on screen. The colours inside a bar show plain shares of the total.
+- **Yellow watts:** Low Power Mode is on, so every power reading runs lower.
+- **Blue watts in the menu bar:** a GPU limit or fan speed is set.
+- **`SSD!` in the menu bar:** today's writes passed 500 GB or three times your median day, whichever is higher. Opening the popover clears it for the day.
+- **App shares:** CPU is a share of all cores together. GPU is the share of time the app kept the GPU busy. The list covers your own processes only and leaves out those that end within 2 seconds.
+
+## Controls
+
+**GPU limit** caps average power at 7, 12, or 25 W, or at a value you choose. Single seconds can go over, so the app warns only when the 10-second average is more than 10% too high. macOS sometimes raises the ceiling on its own, and Anemokey sets it back within about half a second.
+
+**Fans** start on Auto. Manual holds one speed, starting from the last one you used, or 4,000 rpm the first time. When the hottest part of the chip averages 100 °C for about 10 seconds, macOS gets the fans and keeps them for as long as it wants them faster than you do. Your speed then returns.
+
+**Quitting an app** from the list works like quitting from the Dock. A command-line tool gets a terminate signal, for the listed process only. Force Quit asks first.
+
+A small root helper applies the limits, and it runs only while the app does. It puts the fans and GPU back to automatic when the app quits or crashes, and before the Mac sleeps. The helper is started from inside the app bundle, so keep the app in a folder that only you can write to.
+
+## Common questions
+
+**Can you limit GPU power on an Apple silicon Mac?** On this M5 Max, yes. The GPU driver accepts a power ceiling from root, and Anemokey keeps it in place. A 12 W limit averaged 11.5 W across three test loads.
+
+**Why is total power so much higher than CPU plus GPU?** Moving data costs power too, and macOS underestimates some GPU work. In one MLX matrix multiplication the whole Mac drew 27 W, while the CPU and GPU together read about 9 W. Memory took 5.5 W and the caches about 4 W. The rest was the screen, the logic board, and estimates that ran low.
+
+**Is it normal for the fans to be off?** Yes. macOS stops them completely while the chip is cool. Once they start, about 2,300 rpm is the slowest they turn.
+
+**Does watching SSD writes wear out the SSD?** No. The counters are only read.
+
+**Can it limit the CPU as well?** No. Low Power Mode is the built-in way to lower CPU power, and Anemokey shows when it is on.
+
+## What it costs to run
+
+The app reads once a second, or every 10 seconds while the display is off. The app list and most temperature readings stop or slow down when neither the popover nor the window can be seen.
+
+It writes very little to the SSD: a history file of a few KB, saved at most once an hour, at midnight, and on quit, plus a log in `~/Library/Logs/Anemokey` that is capped at 768 KB. Commands shown in the app list are never logged.
+
+## Command line
+
+```bash
+./build/anemokey                                  # raw sensor values
+./build/anemokey --json                           # one snapshot; null means not measured or not set
+sudo ./build/anemokey --gpu-watts 45 --rpm 4000   # hold until Ctrl-C; either option works alone
+```
+
+Holding the fans this way has no heat protection: they stay at your speed until Ctrl-C, however hot the chip gets. The command refuses to run while the app's helper is active.
+
+## Starting without a password
+
+To skip the prompt at every launch, install the helper permanently. It then runs in the background all the time.
 
 ```bash
 sudo ./scripts/install-daemon.sh
 sudo ./scripts/uninstall-daemon.sh
 ```
+
+## Where the data comes from
+
+| Interface | Used for |
+|---|---|
+| System Management Controller (SMC) | Fans, temperatures, and total (`PSTR`), memory (`PZD1`), screen (`PDBR`), and SSD (`PHCR` + `PH0R`) power |
+| `AGXAccelerator` driver | GPU power, the GPU limit, and GPU time per app |
+| `IOReport` | CPU power, GPU load, and memory bandwidth |
+| `AppleCLPC`, the macOS power controller | Cache and memory controller power |
+| NVMe SMART | SSD writes, wear, and temperature |
+
+The `AppleCLPC` counter IDs come from the [macmon](https://github.com/vladkens/macmon) and macpow projects (MIT). A wrong ID reads as zero, which the app treats as missing.
+
+`make test` checks the SSD daily totals, the fan handover, the app list, and the cache estimate.
