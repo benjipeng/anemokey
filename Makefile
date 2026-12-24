@@ -7,7 +7,7 @@ COMMON_SRCS = src/smc.c src/gpu.c src/chip_energy.c src/sensors.c
 COMMON_HDRS = src/smc.h src/gpu.h src/chip_energy.h src/sensors.h
 CLI_SRCS = src/main.c src/probe.c src/hold.c src/ssd.c $(COMMON_SRCS)
 DAEMON_SRCS = src/daemon.c src/daemon_log.c src/fan_policy.c $(COMMON_SRCS)
-APP_SWIFT_SRCS = app/AnemokeyApp.swift app/PopoverView.swift app/MonitorWindow.swift app/SSDTracker.swift app/AppUsage.swift app/GpuLimitWatch.swift app/EventLogger.swift
+APP_SWIFT_SRCS = app/AnemokeyApp.swift app/PopoverView.swift app/MonitorWindow.swift app/SSDTracker.swift app/AppUsage.swift app/ProcessControl.swift app/GpuLimitWatch.swift app/EventLogger.swift
 APP_BIN = build/Anemokey.app/Contents/MacOS/Anemokey
 
 .PHONY: all cli daemon app test clean
@@ -58,7 +58,7 @@ $(APP_BIN): $(APP_SWIFT_SRCS) app/Anemokey-Bridging-Header.h app/Info.plist app/
 	codesign --force --sign - build/Anemokey.app
 	touch build/Anemokey.app
 
-build/app-logic-tests: app/SSDTracker.swift app/GpuLimitWatch.swift app/AppUsage.swift tests/AppLogicTests.swift
+build/app-logic-tests: app/SSDTracker.swift app/GpuLimitWatch.swift app/AppUsage.swift app/ProcessControl.swift tests/AppLogicTests.swift
 	mkdir -p build
 	$(SWIFTC) -parse-as-library $^ -o $@
 

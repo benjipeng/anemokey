@@ -122,6 +122,20 @@ struct AppLogicTests {
         let args = [UInt8]([3, 0, 0, 0]) + Array("/bin/py\0\0\0py\0-m\0train\0SECRET=1\0".utf8)
         expect(AppUsageSampler.command(procargs: args[...]) == "py -m train", "a command line stops before the environment")
 
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try! child.run()
+        func listed(start: UInt64) -> AppUse {
+            AppUse(name: "sleep", pid: child.processIdentifier, start: start, isApp: false, processCount: 1,
+                   cpuPct: 0, gpuPct: nil, memoryBytes: 0, writeRate: 0)
+        }
+        let started = AppUsageSampler.startTime(of: child.processIdentifier)!
+        expect(ProcessControl.end(listed(start: started - 1), force: true) != nil && child.isRunning,
+               "a process that took over a listed ID is left alone")
+        expect(ProcessControl.end(listed(start: started), force: false) == nil, "the listed process is ended")
+        child.waitUntilExit()
+
         print(failures == 0 ? "All app logic tests passed." : "\(failures) failed.")
         exit(failures == 0 ? 0 : 1)
     }

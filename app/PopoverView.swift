@@ -444,22 +444,23 @@ struct PopoverView: View {
         .monospacedDigit()
     }
 
-    /* Always four rows, so the popover does not change height as the list fills in. The list holds
+    /* Always the same number of rows, so the popover does not change height as the list fills in. The list holds
        still under the pointer, because a row that moves away cannot be selected and copied. */
     private func appList(_ live: [AppUse]) -> some View {
         let apps = heldApps ?? live
         return VStack(spacing: 2) {
-            appColumns(cpu: "CPU", gpu: "GPU", memory: "Memory") { Text("Busiest apps") }
-                .font(.system(size: 11))
-                .quiet()
+            appColumns(cpu: "CPU", gpu: "GPU", memory: "Memory") {
+                Text("Busiest apps").font(.system(size: 12, weight: .medium)).foregroundStyle(.primary)
+            }
+            .quiet()
             ForEach(apps, id: \.name) { appRow($0) }
-            ForEach(min(apps.count, 4)..<4, id: \.self) { i in
+            ForEach(min(apps.count, AppsSnapshot.rows)..<AppsSnapshot.rows, id: \.self) { i in
                 Text(apps.isEmpty && i == 0 ? "Measuring…" : " ")
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .quiet()
             }
         }
-        .font(.system(size: 12))
+        .font(.system(size: 11))
         .monospacedDigit()
         .onHover { over in
             isOverApps = over
@@ -483,13 +484,29 @@ struct PopoverView: View {
                     .accessibilityLabel("Process ID \(app.pid)")
             }
         }
+        .contentShape(Rectangle())
         .help(appDetail(app))
+        .contextMenu {
+            if app.pid != getpid() {
+                Button("Quit \(app.name)") { ProcessControl.quit(app) }
+                Button("Force Quit \(app.name)…") { ProcessControl.confirmForceQuit(app) }
+                Divider()
+            }
+            Button("Copy Process ID") { copy("\(app.pid)") }
+            if let command = app.command { Button("Copy Command") { copy(command) } }
+        }
+    }
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     private func appDetail(_ app: AppUse) -> String {
         var lines = [app.command ?? "Process \(app.pid)"]
         if app.processCount > 1 {
-            lines.append("\(app.processCount) processes added together. \(app.pid) is the main or busiest one.")
+            lines.append("\(app.processCount) processes added together. \(app.pid) is the \(app.isApp ? "main" : "busiest") one"
+                         + (app.isApp ? "." : ", and Quit ends only that one."))
         }
         return (lines + ["CPU and GPU are shares of the whole Mac."]).joined(separator: "\n\n")
     }

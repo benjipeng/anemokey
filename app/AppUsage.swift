@@ -5,6 +5,8 @@ import IOKit
 struct AppUse: Equatable, Sendable {
     let name: String
     let pid: pid_t            // the main process of an app; for command-line tools, the busiest one
+    let start: UInt64         // when that process started; tells it from a later one with the same ID
+    let isApp: Bool           // lives in an .app bundle
     let processCount: Int     // how many processes are added together here
     let cpuPct: Double        // share of the whole Mac, the same scale as the CPU row
     let gpuPct: Double?       // share of the time that passed; nil = not measured
@@ -20,7 +22,7 @@ final class AppUsageSampler {
     private struct Identity { let start: UInt64, name: String, isApp: Bool }
     private struct Total {
         var ticks: UInt64 = 0, gpuNs: UInt64 = 0, memory: UInt64 = 0, written: UInt64 = 0
-        var count = 0
+        var count = 0, isApp = false
         var pid: pid_t = 0, pidStart: UInt64 = 0, pidWork = -1.0
     }
 
@@ -55,13 +57,7 @@ final class AppUsageSampler {
         let gpu = gpuTime.sample()
 
         for pid in pids.prefix(count) where pid > 0 {
-            var info = rusage_info_v4()
-            let ok = withUnsafeMutablePointer(to: &info) {
-                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
-                    proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
-                }
-            }
-            guard ok == 0 else { continue }   // not the user's own process
+            guard let info = Self.usage(of: pid) else { continue }   // not the user's own process
             let c = Counters(start: info.ri_proc_start_abstime,
                              cpuTicks: info.ri_user_time + info.ri_system_time,
                              written: info.ri_diskio_byteswritten)
@@ -87,6 +83,7 @@ final class AppUsageSampler {
             t.memory += info.ri_phys_footprint
             t.written += written
             t.count += 1
+            t.isApp = who.isApp
             /* An app's oldest process is its main one. Copies of a tool are separate jobs. */
             let represents = who.isApp ? (t.pid == 0 || c.start < t.pidStart)
                                        : (work > t.pidWork || (work == t.pidWork && c.start < t.pidStart))
@@ -104,12 +101,24 @@ final class AppUsageSampler {
         names = liveNames
         guard !isFirst, seconds > 0 else { return nil }
         return totals.map { name, t in
-            AppUse(name: name, pid: t.pid, processCount: t.count,
+            AppUse(name: name, pid: t.pid, start: t.pidStart, isApp: t.isApp, processCount: t.count,
                    cpuPct: Double(t.ticks) * nsPerTick / 1e9 / seconds / cores * 100,
                    gpuPct: gpu.map { _ in min(100, Double(t.gpuNs) / 1e9 / seconds * 100) },
                    memoryBytes: t.memory,
                    writeRate: Double(t.written) / seconds)
         }
+    }
+
+    static func startTime(of pid: pid_t) -> UInt64? { usage(of: pid)?.ri_proc_start_abstime }
+
+    private static func usage(of pid: pid_t) -> rusage_info_v4? {
+        var info = rusage_info_v4()
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
+        }
+        return status == 0 ? info : nil
     }
 
     /* The full command line, so a "Python" can be told from another. Shown only, never logged,

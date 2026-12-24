@@ -68,6 +68,7 @@ struct SSDSnapshot: Sendable, Equatable {
 }
 
 struct AppsSnapshot: Sendable, Equatable {
+    static let rows = 6
     var busiest: [AppUse] = []   // empty until two samples exist
     var topWriter: AppUse?
 }
@@ -313,7 +314,7 @@ final class TelemetryEngine: @unchecked Sendable {
         guard popoverVisible else { return }
         defer { appsTick += 1 }
         guard appsTick % 2 == 0, let all = appSampler.sample() else { return }
-        apps.busiest = busiest(all, 4).map { var app = $0; app.command = AppUsageSampler.command(of: app.pid); return app }
+        apps.busiest = busiest(all, AppsSnapshot.rows).map { var app = $0; app.command = AppUsageSampler.command(of: app.pid); return app }
         apps.topWriter = all.max { $0.writeRate < $1.writeRate }.flatMap { $0.writeRate >= 1e6 ? $0 : nil }
     }
 
