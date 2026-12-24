@@ -70,15 +70,6 @@ int gpu_read_snapshot(io_service_t service, GpuSnapshot *out) {
             if (read_dict_int64(dict, CFSTR("Device Utilization %"), &v)) {
                 out->device_util_pct = (int32_t)v;
             }
-            if (read_dict_int64(dict, CFSTR("Renderer Utilization %"), &v)) {
-                out->renderer_util_pct = (int32_t)v;
-            }
-            if (read_dict_int64(dict, CFSTR("Alloc system memory"), &v) && v >= 0) {
-                out->alloc_mem_bytes = (uint64_t)v;
-            }
-            if (read_dict_int64(dict, CFSTR("In use system memory"), &v) && v >= 0) {
-                out->in_use_mem_bytes = (uint64_t)v;
-            }
         }
         CFRelease(perf);
     }

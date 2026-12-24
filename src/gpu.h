@@ -15,16 +15,13 @@ typedef struct {
     int32_t max_power_mw;
     int32_t filtered_power_mw;
     int32_t device_util_pct;
-    int32_t renderer_util_pct;
-    uint64_t alloc_mem_bytes;
-    uint64_t in_use_mem_bytes;
 } GpuSnapshot;
 
 /* Open the AGXAccelerator IOKit service (works unprivileged for reads). */
 int gpu_open(io_service_t *service_out);
 void gpu_close(io_service_t service);
 
-/* Read current live GPU power, active power ceiling, utilization, and memory. */
+/* Read current live GPU power, active power ceiling, and utilization. */
 int gpu_read_snapshot(io_service_t service, GpuSnapshot *out);
 
 /* Write an absolute GPU power cap in milliwatts (requires root).

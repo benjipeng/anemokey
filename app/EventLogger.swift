@@ -57,14 +57,6 @@ final class EventLogger: @unchecked Sendable {
     private var lastSuppressedEpochMs: Int64 = 0
     private var suppressedCount: Int = 0
 
-    /* Diagnostic counter for tests (number of write() syscalls issued). */
-    private var _writeCount: Int = 0
-    var writeCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return _writeCount
-    }
-
     init(directory: URL = EventLogger.defaultDirectory, maxFileBytes: Int = EventLogger.kMaxLogFileBytes) {
         self.directory = directory
         self.maxFileBytes = max(1024, maxFileBytes)
@@ -167,27 +159,6 @@ final class EventLogger: @unchecked Sendable {
 
         if !buffer.isEmpty, firstDirtyNs > 0, mono >= firstDirtyNs,
            (mono - firstDirtyNs) >= Self.kPeriodicFlushNs {
-            flushLocked(nowNs: mono)
-        }
-    }
-
-    func flush(nowNs: UInt64? = nil) {
-        let mono = nowNs ?? Self.nowMonotonicNs()
-        lock.lock()
-        defer { lock.unlock() }
-        guard !closed else { return }
-        if suppressedCount > 0, let prev = lastKey {
-            appendLineLocked(
-                epochMs: lastSuppressedEpochMs,
-                level: prev.level,
-                src: prev.src,
-                message: "\(prev.message) suppressed=\(suppressedCount)",
-                nowNs: mono
-            )
-            suppressedCount = 0
-            lastKey = nil
-        }
-        if !buffer.isEmpty {
             flushLocked(nowNs: mono)
         }
     }
@@ -400,7 +371,6 @@ final class EventLogger: @unchecked Sendable {
             while offset < total {
                 let n = Darwin.write(fileFd, base.advanced(by: offset), total - offset)
                 if n > 0 {
-                    _writeCount += 1
                     offset += n
                 } else if n < 0 && errno == EINTR {
                     continue

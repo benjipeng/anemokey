@@ -13,10 +13,9 @@
  * - Restores automatic fans (F*md=0) and uncapped GPU (AbsoluteTarget=-1000)
  *   on startup, on client socket EOF (app quit/crash/SIGKILL), before system
  *   sleep (sequenced ack with 2.5s budget), and on SIGTERM/SIGINT/SIGHUP.
- * - Mandatory SMC thermal sensor monitor: throttled 2s watchdog boosts manual
- *   fans upward to at least 6000 rpm (never slowing a higher manual RPM and
- *   never yielding to slower macOS Auto) if peak CPU/GPU die temp stays
- *   >= 100.0 C for 6s (clears <= 90.0 C).
+ * - Hands manual fans to macOS when the hottest die sensor averages 100 C, or
+ *   when the sensors stop answering, and takes them back once macOS wants less.
+ *   See fan_policy.c.
  * - No system()/popen()/exec*()/dlopen(); ignores environment variables.
  */
 
@@ -84,6 +83,7 @@ typedef struct {
     int gpu_capped;
     int32_t gpu_target_mw;
     int gpu_overridden;
+    uint32_t gpu_override_count; /* never reset, so a client that polls slowly misses nothing */
     int gpu_logged_overridden;
     int gpu_hold_ticks;
     uint32_t gpu_drift_count;
@@ -444,6 +444,7 @@ static void watchdog_tick(DaemonState *st, int force) {
                     st->gpu_hold_ticks = 0;
                     if (!st->gpu_overridden) {
                         st->gpu_overridden = 1;
+                        st->gpu_override_count++;
                         st->gpu_drift_count = 0;
                         st->gpu_drift_min_mw = gs.max_power_mw;
                         st->gpu_drift_max_mw = gs.max_power_mw;
@@ -682,7 +683,7 @@ static void handle_status(DaemonState *st, int fd) {
     snprintf(
         resp, sizeof resp,
         "OK {\"gpu_cap_mw\":%d,\"gpu_stock_mw\":%d,\"gpu_power_mw\":%d,"
-        "\"gpu_capped\":%d,\"gpu_target_mw\":%d,\"gpu_overridden\":%d,"
+        "\"gpu_capped\":%d,\"gpu_target_mw\":%d,\"gpu_override_count\":%u,"
         "\"fan_mode\":%u,\"fan_manual\":%d,"
         "\"fan_target_rpm\":%d,\"fan0_rpm\":%.1f,\"fan1_rpm\":%.1f,"
         "\"fan_min_rpm\":%.0f,\"fan_max_rpm\":%.0f,"
@@ -692,7 +693,7 @@ static void handle_status(DaemonState *st, int fd) {
         gs.filtered_power_mw,
         st->gpu_capped,
         st->gpu_target_mw,
-        st->gpu_overridden,
+        st->gpu_override_count,
         f_mode,
         st->fan_manual,
         st->fan_target_rpm,
@@ -974,7 +975,7 @@ static int init_hardware(DaemonState *st) {
         return 0;
     }
 
-    /* Require a working SMC die temperature monitor so the 95 C guard can never silently disable. */
+    /* Require a working SMC die temperature monitor so the fan handover can never silently disable. */
     st->sensors = sensors_create_smc_only();
     if (st->sensors == NULL) {
         fprintf(stderr, "anemokeyd: failed to initialize mandatory SMC thermal monitor\n");
@@ -1329,7 +1330,7 @@ int main(int argc, char **argv) {
                         (void)write(g_sleep_ack_pipe[1], &seq, 1);
                     }
                 } else if (ev == 'W') {
-                    /* Refresh die temp while still suspended so the external-reset probe
+                    /* Restart the watchdog's clock while still suspended, so the external-reset probe
                        does not mistake our own pre-sleep Auto restore for an external reset. */
                     watchdog_tick(&st, 1);
                     st.suspended = 0;

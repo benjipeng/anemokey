@@ -18,10 +18,9 @@ let kPresets: [GpuPreset] = [
 ]
 
 struct DaemonStatus: Sendable {
-    let gpuCapMw: Int32
     let gpuCapped: Bool
     let gpuTargetMw: Int32
-    let gpuOverridden: Bool
+    let gpuOverrideCount: UInt32   // since the helper started
     let fanManual: Bool
     let fanTargetRpm: Int32
     let thermalOverride: Bool
@@ -88,7 +87,6 @@ struct SnapshotUpdate: Sendable {
     let gpuPowerW: Double?
     let gpuOverLimitAverageW: Double?   // set only while the 10 s average really exceeds the limit
     let memUsedGb: Double?
-    let memTotalGb: Double
     let memBwGbs: Double?
     let dramPowerW: Double?
     let cachesPowerW: Double?
@@ -103,7 +101,6 @@ struct SnapshotUpdate: Sendable {
     let fan1Rpm: Double?
     let fanMinRpm: Double
     let fanMaxRpm: Double
-    let fanManualActive: Bool
     let daemonConnected: Bool
     let daemonBusy: Bool
     let daemonStatus: DaemonStatus?
@@ -124,7 +121,6 @@ struct TelemetryViewState: Equatable {
     var gpuOverLimitAverageW: Double?
 
     var memUsedGb: Double?
-    var memTotalGb: Double = 128
     var memBwGbs: Double?
     var dramPowerW: Double?
     var cachesPowerW: Double?
@@ -141,7 +137,6 @@ struct TelemetryViewState: Equatable {
     var fan1Rpm: Double?
     var fanMinRpm: Double = 0
     var fanMaxRpm: Double = 0
-    var fanManualActive: Bool = false
 
     var daemonConnected: Bool = false
     var daemonBusy: Bool = false
@@ -155,15 +150,6 @@ struct TelemetryViewState: Equatable {
 
     var hasValidFanRange: Bool {
         fanMaxRpm > fanMinRpm && fanMinRpm > 0
-    }
-
-    var thermalLabel: String {
-        switch thermalLevel {
-        case 0: return "Nominal"
-        case 1: return "Fair"
-        case 2: return "Serious"
-        default: return "Critical"
-        }
     }
 }
 
@@ -194,7 +180,8 @@ final class TelemetryEngine: @unchecked Sendable {
     private var apps = AppsSnapshot()
     private var appsTick: Int = 0
     private var gpuWatch = GpuLimitWatch()
-    private var gpuWasOverridden: Bool = false
+    private var gpuOverridesSeen: UInt32?
+    private var isDisplayAsleep: Bool = false
     private var gpuWasExceeded: Bool = false
     private var gpuContextPending: Bool = false
     private var gpuContextLastNs: UInt64 = 0
@@ -220,9 +207,6 @@ final class TelemetryEngine: @unchecked Sendable {
         ioQueue.async { [weak self] in
             guard let self, !self.isStopped else { return }
             self.popoverVisible = visible
-            if let s = self.sensors {
-                sensors_set_temp_stride(s, visible ? 1 : 2)
-            }
             if visible {
                 self.statusPollTick = 0
                 self.ssdNextPollNs = 0
@@ -248,6 +232,7 @@ final class TelemetryEngine: @unchecked Sendable {
     func setDisplayAsleep(_ asleep: Bool) {
         ioQueue.async { [weak self] in
             guard let self, !self.isStopped, let t = self.timer else { return }
+            self.isDisplayAsleep = asleep
             self.gpuWatch = GpuLimitWatch()   // its window assumes one reading per second
             self.schedule(t, displayAsleep: asleep)
             if !asleep { self.pollOnce() }
@@ -258,9 +243,7 @@ final class TelemetryEngine: @unchecked Sendable {
         ioQueue.async { [weak self] in
             guard let self else { return }
             self.sensors = sensors_create()
-            if let s = self.sensors {
-                sensors_set_temp_stride(s, self.popoverVisible ? 1 : 2)
-            } else {
+            if self.sensors == nil {
                 self.logger.log(.err, src: "app", "sensors_init_fail")
             }
             let connected = self.connectIfNeeded()
@@ -339,11 +322,13 @@ final class TelemetryEngine: @unchecked Sendable {
        the entry is written one tick after the event. */
     private func watchGpuLimit(sample: TelemetrySample, status: DaemonStatus?, lowPowerMode: Bool) {
         let target = status.flatMap { $0.gpuCapped ? Double($0.gpuTargetMw) / 1000 : nil }
-        gpuWatch.add(watts: measured(sample.gpu_power_w), targetW: target)
-        let overridden = target != nil && status?.gpuOverridden == true
+        if !isDisplayAsleep { gpuWatch.add(watts: measured(sample.gpu_power_w), targetW: target) }
+        /* A lower count means a new helper, which starts from zero. */
+        let overrides = status?.gpuOverrideCount
+        let overridden = overrides.map { $0 > (gpuOverridesSeen ?? $0) } ?? false
         let exceeded = gpuWatch.isExceeded
         defer {
-            gpuWasOverridden = overridden
+            gpuOverridesSeen = overrides
             gpuWasExceeded = exceeded
         }
 
@@ -359,7 +344,7 @@ final class TelemetryEngine: @unchecked Sendable {
                        + "thermal=\(sample.thermal_level) low_power=\(lowPowerMode ? 1 : 0) top_apps_cpu_gpu=\(top.isEmpty ? "na" : top)")
         }
         let now = EventLogger.nowMonotonicNs()
-        if (overridden && !gpuWasOverridden) || (exceeded && !gpuWasExceeded),
+        if overridden || (exceeded && !gpuWasExceeded),
            gpuContextLastNs == 0 || now - gpuContextLastNs >= 60_000_000_000 {
             gpuContextLastNs = now
             gpuContextPending = true
@@ -647,19 +632,17 @@ final class TelemetryEngine: @unchecked Sendable {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        let gpuCapMw = Int32((obj["gpu_cap_mw"] as? NSNumber)?.intValue ?? 0)
         let gpuCapped = ((obj["gpu_capped"] as? NSNumber)?.intValue ?? 0) != 0
         let gpuTargetMw = Int32((obj["gpu_target_mw"] as? NSNumber)?.intValue ?? 0)
-        let gpuOverridden = ((obj["gpu_overridden"] as? NSNumber)?.intValue ?? 0) != 0
+        let gpuOverrideCount = (obj["gpu_override_count"] as? NSNumber)?.uint32Value ?? 0
         let fanManual = ((obj["fan_manual"] as? NSNumber)?.intValue ?? 0) != 0
         let fanTargetRpm = Int32((obj["fan_target_rpm"] as? NSNumber)?.intValue ?? 0)
         let thermalOverride = ((obj["thermal_override"] as? NSNumber)?.intValue ?? 0) != 0
         let logSeq = (obj["log_seq"] as? NSNumber)?.uint64Value ?? 0
         let status = DaemonStatus(
-            gpuCapMw: gpuCapMw,
             gpuCapped: gpuCapped,
             gpuTargetMw: gpuTargetMw,
-            gpuOverridden: gpuOverridden,
+            gpuOverrideCount: gpuOverrideCount,
             fanManual: fanManual,
             fanTargetRpm: fanTargetRpm,
             thermalOverride: thermalOverride,
@@ -678,6 +661,9 @@ final class TelemetryEngine: @unchecked Sendable {
     private func pollOnce() {
         autoreleasepool {
             guard let s = sensors else { return }
+            /* The temperature sensors are the costly part of a sample. While nobody is looking they
+               only matter during a handover, when the menu bar shows the temperature. */
+            sensors_set_temp_stride(s, popoverVisible ? 1 : (lastDaemonStatus?.thermalOverride == true ? 2 : 10))
             var sample = TelemetrySample()
             guard sensors_sample(s, &sample) != 0 else {
                 logger.log(.warn, src: "app", "sensors_sample_fail")
@@ -698,8 +684,8 @@ final class TelemetryEngine: @unchecked Sendable {
 
             reconnectCounter += 1
             let retryInterval = daemonBusy ? 6 : 3
-            if sockFd < 0 && reconnectCounter % retryInterval == 0 && Darwin.access(kDaemonSocketPath, F_OK) == 0 {
-                _ = connectIfNeeded()
+            if sockFd < 0 && reconnectCounter % retryInterval == 0 {
+                _ = connectIfNeeded()   // also clears "busy" once the other session is gone
             }
 
             var dStatus: DaemonStatus? = nil
@@ -719,7 +705,7 @@ final class TelemetryEngine: @unchecked Sendable {
 
             /* Whether a limit is set comes from anemokeyd's lease; whether it holds, from GpuLimitWatch. */
             let gpuCapped = dStatus?.gpuCapped ?? false
-            let fanManual = (sample.fan_mode.0 != 0 || sample.fan_mode.1 != 0)
+            let fanManual = dStatus?.fanManual == true || sample.fan_mode.0 > 0 || sample.fan_mode.1 > 0
 
             /* Without a temperature the handover means dead sensors, not heat. */
             let barState = overrideFlag && sample.die_peak_temp_c.isFinite ? 2 : ((gpuCapped || fanManual) ? 1 : 0)
@@ -744,7 +730,6 @@ final class TelemetryEngine: @unchecked Sendable {
                 gpuPowerW: gpuW,
                 gpuOverLimitAverageW: gpuWatch.isExceeded ? gpuWatch.average : nil,
                 memUsedGb: measured(sample.mem_used_gb),
-                memTotalGb: sample.mem_total_gb > 0 ? sample.mem_total_gb : 128.0,
                 memBwGbs: measured(sample.mem_bw_gbs),
                 dramPowerW: measured(sample.dram_power_w),
                 cachesPowerW: measured(sample.caches_power_w),
@@ -759,7 +744,6 @@ final class TelemetryEngine: @unchecked Sendable {
                 fan1Rpm: measured(sample.fan_rpm.1),
                 fanMinRpm: sample.fan_min_rpm,
                 fanMaxRpm: sample.fan_max_rpm,
-                fanManualActive: fanManual,
                 daemonConnected: connected,
                 daemonBusy: daemonBusy,
                 daemonStatus: dStatus,
@@ -804,7 +788,10 @@ final class MonitorModel: ObservableObject {
     private var pendingAuthProc: Process?
     private var syncedFromDaemonOnce: Bool = false
     private var pendingCommands: Int = 0
-    private var ssdAlertSeenDay: String?
+    /* Kept across launches; written only when a new day's alert has been seen. */
+    private var ssdAlertSeenDay: String? = UserDefaults.standard.string(forKey: "ssdAlertSeenDay") {
+        didSet { if ssdAlertSeenDay != oldValue { UserDefaults.standard.set(ssdAlertSeenDay, forKey: "ssdAlertSeenDay") } }
+    }
     private var isDisplayAsleep: Bool = false
 
     var hasValidFanRange: Bool {
@@ -868,6 +855,9 @@ final class MonitorModel: ObservableObject {
         isPopoverVisible = visible
         engine?.setPopoverVisible(visible)
         if visible {
+            /* These are from the last time someone looked. */
+            latestViewState.apps = AppsSnapshot()
+            latestViewState.ssd.writeRate = nil
             viewState = latestViewState
             acknowledgeSSDAlertIfVisible()
         }
@@ -1147,7 +1137,6 @@ final class MonitorModel: ObservableObject {
         next.gpuPowerW = u.gpuPowerW
         next.gpuOverLimitAverageW = u.gpuOverLimitAverageW
         next.memUsedGb = u.memUsedGb
-        next.memTotalGb = u.memTotalGb
         next.memBwGbs = u.memBwGbs
         next.dramPowerW = u.dramPowerW
         next.cachesPowerW = u.cachesPowerW
@@ -1180,7 +1169,6 @@ final class MonitorModel: ObservableObject {
                 setIfChanged(\.fanSliderRpm, clamped)
             }
         }
-        next.fanManualActive = u.fanManualActive
 
         let wasConnected = latestViewState.daemonConnected
         let wasBusy = latestViewState.daemonBusy
@@ -1340,10 +1328,9 @@ private func loadColor(_ values: [Double?]) -> NSColor {
 /* Menu bar item: total watts stacked over the last 40 seconds of load to stay narrow, drawn about one horizon with CPU
    rising above it and GPU mirrored below. Position says which is which; colour says how
    busy it is.
-   The number turns blue while a GPU limit or fan speed is held, otherwise yellow in
-   Low Power Mode. It gives way to the die
-   temperature during a thermal boost, and to "SSD!" once a day's writes pass the alert level,
-   until the popover is opened. */
+   The number turns blue while a GPU limit or fan speed is held, otherwise yellow in Low Power
+   Mode. It gives way to the die temperature while macOS has taken the fans because of heat, and
+   to "SSD!" once a day's writes pass the alert level, until the popover is opened. */
 private func makeMenuBarImage(data: MenuBarData, loads: [LoadSample], appearance: NSAppearance) -> NSImage {
     let label: String
     let color: NSColor

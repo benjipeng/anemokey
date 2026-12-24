@@ -60,11 +60,14 @@ private enum Format {
 
     /* "No swap  6 GB/s  20 GB". Under 50 MB of swap is leftover, not pressure. */
     static func memory(usedGb: Double?, bandwidthGbs: Double?, swap: UInt64?) -> String {
-        [swap.map { $0 < 50_000_000 ? "No swap" : "Swap \(bytes($0))" },
+        [swap.map { $0 < 50_000_000 ? "No swap" : "Swap \(memory($0))" },
          bandwidthGbs.map { String(format: "%.0f GB/s", $0) },
          usedGb.map { String(format: "%.0f GB", $0) } ?? missing]
             .compactMap { $0 }.joined(separator: "  ")
     }
+
+    /* Memory counts in binary gigabytes, like Activity Monitor; drives count in decimal ones. */
+    static func memory(_ v: UInt64) -> String { bytes(UInt64(Double(v) * 1e9 / 1_073_741_824)) }
 
     static func rate(_ v: Double?) -> String {
         guard let v else { return missing }
@@ -253,7 +256,7 @@ private struct SSDSection: View {
 
     private var lifetime: String {
         guard let life = ssd.lifetimeBytes, let used = ssd.percentUsed else {
-            return "SSD counters not responding. Retrying every minute."
+            return "SSD counters not responding. Retrying."
         }
         return "\(used)% of rated life used, \(Format.bytes(life)) in total" + (ssd.tempC.map { ", \($0)°." } ?? ".")
     }
@@ -322,6 +325,7 @@ struct PopoverView: View {
     var onOpenWindow: (() -> Void)?   // nil when this already is the window
     @State private var secondsAgo: Int?
     @State private var heldApps: [AppUse]?
+    @State private var isOverApps = false
     @Environment(\.onGlass) private var onGlass
 
     var body: some View {
@@ -457,12 +461,18 @@ struct PopoverView: View {
         }
         .font(.system(size: 12))
         .monospacedDigit()
-        .onHover { heldApps = $0 && !live.isEmpty ? live : nil }
+        .onHover { over in
+            isOverApps = over
+            heldApps = over && !live.isEmpty ? live : nil
+        }
+        .onChange(of: live) {   // the pointer was already here when the first list arrived
+            if isOverApps && heldApps == nil && !live.isEmpty { heldApps = live }
+        }
     }
 
     private func appRow(_ app: AppUse) -> some View {
         appColumns(cpu: String(format: "%.1f%%", app.cpuPct), gpu: Format.percent(app.gpuPct),
-                   memory: Format.bytes(app.memoryBytes)) {
+                   memory: Format.memory(app.memoryBytes)) {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text(app.name).truncationMode(.middle)
                 Text(verbatim: "\(app.pid)")

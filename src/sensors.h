@@ -20,9 +20,7 @@ typedef struct {
     double gpu_peak_temp_c;
     double gpu_power_w;
     double gpu_sram_power_w; /* SMC PS2b (GPU SRAM / NAX fabric rail on M5 Max) */
-    int32_t gpu_cap_mw;
-    int32_t gpu_stock_mw;
-    int gpu_is_capped;
+    int32_t gpu_cap_mw; /* 0 or less = no limit */
 
     /* Memory & ANE */
     double mem_used_gb;
@@ -46,7 +44,7 @@ typedef struct {
     double fan_rpm[2];
     double fan_min_rpm;
     double fan_max_rpm;
-    uint8_t fan_mode[2];
+    int fan_mode[2]; /* 0=automatic, -1=not measured */
 } TelemetrySample;
 
 /* Create an unprivileged telemetry collector for M5 Max (SMC + AGX + IOReport + Mach). */
@@ -64,9 +62,6 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out);
 /* Configure SMC die-temp/palm/fan read cadence (1 = every sample, 2 = every other sample).
    Power keys, AGX, Mach, and IOReport continue sampling on every sensors_sample() call. */
 void sensors_set_temp_stride(AnemokeySensors *s, unsigned stride);
-
-/* Number of IOReport channels visited in the most recent sample/subscription. */
-unsigned sensors_ioreport_channel_count(const AnemokeySensors *s);
 
 /* Fast SMC-only peak CPU/GPU die temperature read (used by daemon thermal safety guard). */
 int sensors_read_die_peak_c(AnemokeySensors *s, double *peak_c_out);

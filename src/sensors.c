@@ -106,10 +106,7 @@ struct AnemokeySensors {
     double cached_die_peak_temp_c;
     double cached_palm_temp_c;
     double cached_fan_rpm[2];
-    uint8_t cached_fan_mode[2];
-
-    /* Stock GPU ceiling recorded when uncapped. */
-    int32_t gpu_stock_mw;
+    int cached_fan_mode[2];
 
     /* Mach CPU tick baseline. */
     int has_prev_cpu;
@@ -125,7 +122,6 @@ struct AnemokeySensors {
     CFTypeRef ior_sub;
     CFMutableDictionaryRef ior_sub_ch;
     CFDictionaryRef ior_prev_sample;
-    unsigned ior_channel_count;
     uint64_t prev_ns;
 
     /* Cached delta values preserved if sensors_sample() is invoked with dt < 50ms. */
@@ -339,15 +335,6 @@ static void init_ioreport(AnemokeySensors *s) {
     s->ior_sub = sub;
     s->ior_sub_ch = sub_ch;
     s->ior_prev_sample = IOReportCreateSamples(s->ior_sub, s->ior_sub_ch, NULL);
-    if (s->ior_prev_sample != NULL) {
-        __block unsigned cnt = 0;
-        IOReportIterate(s->ior_prev_sample, ^int(CFDictionaryRef item) {
-            (void)item;
-            cnt++;
-            return 0;
-        });
-        s->ior_channel_count = cnt;
-    }
     s->prev_ns = now_ns();
 }
 
@@ -482,11 +469,7 @@ static void open_smc(AnemokeySensors *s) {
 }
 
 static void open_gpu(AnemokeySensors *s) {
-    GpuSnapshot gs;
-    if (gpu_open(&s->agx_svc) == KERN_SUCCESS && gpu_read_snapshot(s->agx_svc, &gs) &&
-        gs.max_power_mw > kGpuMaxCapMw) {
-        s->gpu_stock_mw = gs.max_power_mw;
-    }
+    (void)gpu_open(&s->agx_svc);
 }
 
 static void retry_discovery_if_needed(AnemokeySensors *s) {
@@ -602,10 +585,6 @@ void sensors_set_temp_stride(AnemokeySensors *s, unsigned stride) {
     }
 }
 
-unsigned sensors_ioreport_channel_count(const AnemokeySensors *s) {
-    return (s != NULL) ? s->ior_channel_count : 0;
-}
-
 int sensors_read_die_peak_c(AnemokeySensors *s, double *peak_c_out) {
     if (s == NULL || peak_c_out == NULL) {
         return 0;
@@ -638,7 +617,7 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
         .gpu_sram_power_w = NAN, .mem_used_gb = NAN, .mem_bw_gbs = NAN, .dram_power_w = NAN,
         .caches_power_w = NAN, .ane_bw_gbs = NAN, .total_power_w = NAN, .soc_power_w = NAN,
         .screen_power_w = NAN, .ssd_power_w = NAN, .palm_temp_c = NAN,
-        .die_peak_temp_c = NAN, .fan_rpm = {NAN, NAN}, .thermal_level = -1,
+        .die_peak_temp_c = NAN, .fan_rpm = {NAN, NAN}, .fan_mode = {-1, -1}, .thermal_level = -1,
     };
 
     out->mem_total_gb = s->mem_total_gb;
@@ -762,11 +741,6 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
     if (s->agx_svc != 0 && gpu_read_snapshot(s->agx_svc, &gs)) {
         if (gs.filtered_power_mw >= 0) out->gpu_power_w = (double)gs.filtered_power_mw / 1000.0;
         out->gpu_cap_mw = gs.max_power_mw;
-        if (gs.max_power_mw > kGpuMaxCapMw) {
-            s->gpu_stock_mw = gs.max_power_mw;
-        }
-        out->gpu_stock_mw = s->gpu_stock_mw;
-        out->gpu_is_capped = 0;
         if (gs.device_util_pct >= 0) out->gpu_usage_pct = (double)gs.device_util_pct;
     }
 
@@ -810,11 +784,9 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
                 __block double ane_bw_weighted = 0.0;
                 __block double cpu_w_weighted = 0.0;
                 __block int64_t cpu_max_ticks = 0;
-                __block unsigned visited = 0;
                 __block int saw_amcc = 0, saw_ane = 0, saw_cpu = 0;
 
                 IOReportIterate(delta, ^int(CFDictionaryRef item) {
-                    visited++;
                     char grp[64], subg[64], chn[128], unit[32];
                     cf_copy_cstr(IOReportChannelGetGroup(item), grp, sizeof grp);
                     cf_copy_cstr(IOReportChannelGetSubGroup(item), subg, sizeof subg);
@@ -868,7 +840,6 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
                     }
                     return 0;
                 });
-                s->ior_channel_count = visited;
 
                 if (gpu_energy_w >= 0.0) {
                     out->gpu_power_w = gpu_energy_w;

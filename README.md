@@ -19,7 +19,7 @@ Combines three hardware interfaces without kernel extensions, without disabling 
 - **Other** is the total minus everything else: the logic board, wireless, power conversion, and whatever the estimates miss. In Low Power Mode it was 2 to 4 W at idle, 5 to 8 W with MLX keeping the GPU busy, and about 1 W while the CPU copied memory. That last figure is lower than idle, so the estimates can also run high.
 - **Screen watts** (SMC `PDBR`) cover the built-in backlight only. Going from full to minimum brightness moved the key by 4.4 W and the whole-Mac total by 4.75 W, so it reads about 8% low, and the difference lands in "Other". The backlight dims by zone, so a white page draws more than a dark one at the same brightness.
 - **SSD watts** (SMC `PHCR` + `PH0R`) were identified by alternating uncached reads with rest: together they went from 0.1 W to 4.0 W at about 11 GB/s, while the whole-Mac total rose by 4.7 W. Not checked under heavy writes.
-- **The GPU limit** is an average, not a ceiling: single seconds can overshoot. The popover warns only when the 10 second average exceeds the limit by more than 10% (at least 1 W). macOS sometimes moves the ceiling by itself; each time, a `gpu_limit_context` line in `~/Library/Logs/Anemokey/anemokey.log` records what the Mac was doing.
+- **The GPU limit** is an average, not a ceiling: single seconds can overshoot. The popover warns only when the 10 second average exceeds the limit by more than 10% (at least 1 W). macOS sometimes moves the ceiling by itself; at most once a minute, a `gpu_limit_context` line in `~/Library/Logs/Anemokey/anemokey.log` records what the Mac was doing.
 - **The Memory row** shows swap, current bandwidth (reads plus writes, possibly 10 to 20% low), and memory in use.
 - **The power chart** has a log scale that starts at 1 W, so idle and a burst in the same minute are both readable. Its top is the first of 10, 20, 50, 100, 200, or 500 W that holds the highest reading of the last 90 seconds. Only the height of a bar is logarithmic. The colours inside it show each part's plain share of the total.
 - **Open in window** moves the popover's content into a window that you can place anywhere. While it is open, clicking the menu bar item brings it forward. A window that is fully covered updates no more than a closed popover. The window is clear glass over a backing layer. By calculation, small text keeps a contrast of at least 4.5:1 even with pure white or black behind it.
@@ -60,6 +60,8 @@ open build/Anemokey.app
 sudo ./build/anemokey --gpu-watts 45                # Foreground GPU plateau hold (Ctrl-C restores)
 sudo ./build/anemokey --gpu-watts 45 --rpm 4000     # Foreground GPU + fan hold (Ctrl-C restores)
 ```
+
+A CLI fan hold has no heat protection: it keeps the speed you gave until Ctrl-C, however hot the chip gets. In the app, the helper hands the fans to macOS instead.
 
 *(CLI `--rpm` / `--gpu-watts` holds refuse to run while `anemokeyd` holds `/var/run/dev.ac.anemokeyd/lock`, so they cannot clobber an active app session. Note that zero-install session mode elevates `Contents/MacOS/anemokeyd` inside the app bundle; keep `Anemokey.app` in a trusted directory or use optional LaunchDaemon mode if you require a root-owned helper path.)*
 

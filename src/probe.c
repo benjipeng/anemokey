@@ -304,8 +304,8 @@ int anemokey_probe_json(void) {
     }
     sensors_destroy(s);
 
-    const char *thermal_names[] = {"Nominal", "Fair", "Serious", "Critical"};
-    const char *th = (t.thermal_level >= 0 && t.thermal_level <= 3) ? thermal_names[t.thermal_level] : "Unknown";
+    const char *thermal_names[] = {"Nominal", "Moderate", "Heavy", "Trapping"};
+    const char *th = (t.thermal_level >= 0 && t.thermal_level <= 3) ? thermal_names[t.thermal_level] : NULL;
     SsdHealth ssd;
     SsdReader *reader = ssd_open();
     int have_ssd = ssd_read(reader, &ssd);
@@ -321,7 +321,7 @@ int anemokey_probe_json(void) {
     json_num("gpu_peak_c", t.gpu_peak_temp_c, 1);
     json_num("gpu_w", t.gpu_power_w, 2);
     json_num("gpu_sram_w", t.gpu_sram_power_w, 2);
-    printf("\"gpu_cap_mw\":%d,\"gpu_capped\":%s,", t.gpu_cap_mw, t.gpu_is_capped ? "true" : "false");
+    json_num("gpu_cap_mw", t.gpu_cap_mw > 0 ? t.gpu_cap_mw : NAN, 0); /* null = no limit */
     json_num("mem_used_gb", t.mem_used_gb, 2);
     json_num("mem_total_gb", t.mem_total_gb, 0);
     json_num("mem_bw_gbs", t.mem_bw_gbs, 1);
@@ -333,7 +333,6 @@ int anemokey_probe_json(void) {
     json_num("ssd_w", t.ssd_power_w, 2);
     json_num("total_w", t.total_power_w, 2);
     json_num("palm_temp_c", t.palm_temp_c, 1);
-    printf("\"thermal\":\"%s\",", th);
     json_num("fan0_rpm", t.fan_rpm[0], 1);
     json_num("fan1_rpm", t.fan_rpm[1], 1);
     int have_range = t.fan_max_rpm > t.fan_min_rpm;
@@ -344,6 +343,9 @@ int anemokey_probe_json(void) {
     json_num("ssd_spare_pct", have_ssd ? ssd.spare_pct : NAN, 0);
     json_num("ssd_media_errors", have_ssd ? (double)ssd.media_errors : NAN, 0);
     json_num("ssd_temp_c", have_ssd ? ssd.temp_c : NAN, 0);
-    printf("\"fan0_mode\":%u,\"fan1_mode\":%u}\n", t.fan_mode[0], t.fan_mode[1]);
+    json_num("fan0_mode", t.fan_mode[0] >= 0 ? t.fan_mode[0] : NAN, 0);
+    json_num("fan1_mode", t.fan_mode[1] >= 0 ? t.fan_mode[1] : NAN, 0);
+    if (th != NULL) printf("\"thermal\":\"%s\"}\n", th);
+    else printf("\"thermal\":null}\n");
     return 0;
 }
