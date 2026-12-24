@@ -81,8 +81,8 @@ private enum Format {
     }
 }
 
-/* Power over the last 90 seconds. The height of a bar is the total on a log scale, so 4 W at idle
-   and a 200 W burst are both readable. Inside a bar the colours split that height by plain share:
+/* Power over the last 90 seconds. The height of a bar is the total on a log scale, so idle and
+   a burst in the same minute are both readable. Inside a bar the colours split that height by plain share:
    stacking the parts on a log scale would make whatever sits at the bottom look largest. Stable
    loads sit at the bottom so movement in the CPU and GPU is not shaken by what is underneath.
    Seconds without a total are left empty. */
@@ -91,21 +91,50 @@ private struct PowerChart: View {
     @Binding var secondsAgo: Int?
 
     private static let slots = MonitorModel.maxHistoryCount
-    private static let floorW = 2.0
+    /* From 1 W up to the first step that holds the highest reading on screen. Few, fixed steps keep
+       the scale from shifting every second, and a burst keeps its step until it scrolls away. */
+    private struct Scale {
+        let top: Double
+        let marks: [Int]
 
-    /* The range stays put unless a burst goes past it, so a height means the same all the time. */
-    static func fraction(_ watts: Double, top: Double) -> CGFloat {
-        CGFloat(max(0, log(watts / floorW) / log(top / floorW)))
+        private static let steps = [Scale(top: 10, marks: [10, 3]), Scale(top: 20, marks: [20, 5]),
+                                    Scale(top: 50, marks: [50, 10]), Scale(top: 100, marks: [100, 10]),
+                                    Scale(top: 200, marks: [200, 20]), Scale(top: 500, marks: [500, 30])]
+
+        static func fitting(_ peak: Double) -> Scale { steps.first { peak <= $0.top } ?? steps[steps.count - 1] }
+
+        func fraction(_ watts: Double) -> CGFloat { CGFloat(min(1, max(0, log(watts) / log(top)))) }
     }
 
     var body: some View {
-        let top = max(200, history.compactMap(\.totalW).max() ?? 0)
+        let scale = Scale.fitting(history.compactMap(\.totalW).max() ?? 0)
+        /* The scale has its own column, because the newest and often tallest bars are on the right. */
+        HStack(spacing: 4) {
+            bars(scale)
+            GeometryReader { geo in
+                ForEach(scale.marks, id: \.self) { mark in
+                    Text("\(mark) W")
+                        .font(.system(size: 9))
+                        .quiet()
+                        .fixedSize()
+                        .frame(width: geo.size.width, alignment: .trailing)
+                        .position(x: geo.size.width / 2, y: max(5, geo.size.height * (1 - scale.fraction(Double(mark)))))
+                }
+            }
+            .frame(width: 27)
+            .accessibilityHidden(true)
+        }
+        .frame(height: 56)
+        .help("Height is total power on a log scale. Colours show each part's share of it.")
+    }
+
+    private func bars(_ scale: Scale) -> some View {
         Canvas { ctx, size in
             let step = size.width / CGFloat(Self.slots)
             let first = Self.slots - history.count
 
-            for mark in [10.0, 100] {
-                let y = size.height * (1 - Self.fraction(mark, top: top))
+            for mark in scale.marks {
+                let y = size.height * (1 - scale.fraction(Double(mark)))
                 ctx.fill(Path(CGRect(x: 0, y: y, width: size.width, height: 0.5)), with: .color(.primary.opacity(0.15)))
             }
 
@@ -115,29 +144,18 @@ private struct PowerChart: View {
                              (s.cachesW ?? 0, Ink.caches), (s.memoryW ?? 0, Ink.memory),
                              (s.gpuW ?? 0, Ink.gpu), (s.cpuW ?? 0, Ink.cpu)]
                 /* Estimates can add up to more than the total. They still share its height. */
-                let scale = max(1, size.height * Self.fraction(total, top: top)) / CGFloat(parts.reduce(0) { $0 + $1.0 })
+                let perWatt = max(1, size.height * scale.fraction(total)) / CGFloat(parts.reduce(0) { $0 + $1.0 })
                 let x = CGFloat(first + i) * step
                 let faded = secondsAgo != nil && secondsAgo != history.count - 1 - i
                 var y = size.height
                 for (watts, color) in parts {
-                    let h = CGFloat(watts) * scale
+                    let h = CGFloat(watts) * perWatt
                     guard h > 0.25 else { continue }
                     /* A sliver of background between layers keeps neighbours distinct without colour. */
                     let gap: CGFloat = h > 3 ? 1 : 0
                     ctx.fill(Path(CGRect(x: x, y: y - h + gap, width: step - 0.75, height: h - gap)),
                              with: .color(color.opacity(faded ? 0.35 : 1)))
                     y -= h
-                }
-            }
-        }
-        .overlay(alignment: .topTrailing) {
-            GeometryReader { geo in
-                ForEach([10, 100], id: \.self) { mark in
-                    Text("\(mark) W")
-                        .font(.system(size: 9))
-                        .quiet()
-                        .frame(width: 40, alignment: .trailing)
-                        .position(x: geo.size.width - 20, y: geo.size.height * (1 - Self.fraction(Double(mark), top: top)) - 6)
                 }
             }
         }
@@ -152,8 +170,6 @@ private struct PowerChart: View {
                 }
             }
         }
-        .frame(height: 56)
-        .help("Height is total power on a log scale. Colours show each part's share of it.")
         .accessibilityElement()
         .accessibilityLabel("Power over the last 90 seconds")
         .accessibilityValue(Format.watts(history.last?.totalW))
@@ -314,7 +330,10 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 7) {
                 header(vs)
+                /* The big number has empty space under it, so the chart moves up into it, unless a note
+                   sits between the two. */
                 PowerChart(history: vs.history, secondsAgo: $secondsAgo)
+                    .padding(.top, hasNote(vs) ? 0 : -6)
                 table(vs)
             }
             Ink.hairline.frame(height: 1)
@@ -335,6 +354,14 @@ struct PopoverView: View {
     private func pointed(_ vs: TelemetryViewState) -> HistorySample? {
         guard let ago = secondsAgo, ago < vs.history.count else { return nil }
         return vs.history[vs.history.count - 1 - ago]
+    }
+
+    private func sensorsSilent(_ vs: TelemetryViewState) -> Bool {
+        vs.diePeakTempC == nil && !vs.history.isEmpty
+    }
+
+    private func hasNote(_ vs: TelemetryViewState) -> Bool {
+        sensorsSilent(vs) || vs.lowPowerMode || vs.thermalLevel > 0
     }
 
     private func header(_ vs: TelemetryViewState) -> some View {
@@ -367,7 +394,7 @@ struct PopoverView: View {
                     .font(.system(size: 11)).monospacedDigit()
                 }
             }
-            if vs.diePeakTempC == nil && !vs.history.isEmpty {
+            if sensorsSilent(vs) {
                 Notice("The temperature sensors aren't responding. Trying again every 30 seconds.")
             }
             if vs.lowPowerMode {
