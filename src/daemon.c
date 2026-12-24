@@ -97,6 +97,8 @@ typedef struct {
     int32_t fan_target_rpm;
     FanPolicy fan_policy;
     double fan_system_rpm; /* macOS's target at the last tick while it had the fans */
+    int fan_restore_pending; /* a restore failed; the watchdog tries again */
+    int gpu_restore_pending;
     int suspended;
     uint64_t last_watchdog_ns;
     uint64_t last_gpu_watchdog_ns;
@@ -282,10 +284,13 @@ static int restore_fans_auto(DaemonState *st) {
             usleep(40000);
         }
         if (!restored) {
-            daemon_log_append(&g_log, "ERR", "smc_restore_fail key=%s", st->fan_mode_keys[f]);
+            if (!st->fan_restore_pending) { /* once, not on every retry */
+                daemon_log_append(&g_log, "ERR", "smc_restore_fail key=%s", st->fan_mode_keys[f]);
+            }
             failed = 1;
         }
     }
+    st->fan_restore_pending = failed;
     return failed == 0;
 }
 
@@ -352,9 +357,13 @@ static int restore_gpu_uncap(DaemonState *st) {
     int32_t rb = 0;
     kern_return_t kr = gpu_uncap_power(st->agx_svc, &rb);
     if (kr != KERN_SUCCESS) {
-        daemon_log_append(&g_log, "ERR", "gpu_uncap_fail kr=0x%x", (unsigned)kr);
+        if (!st->gpu_restore_pending) {
+            daemon_log_append(&g_log, "ERR", "gpu_uncap_fail kr=0x%x", (unsigned)kr);
+        }
+        st->gpu_restore_pending = 1;
         return 0;
     }
+    st->gpu_restore_pending = 0;
     if (rb > kGpuMaxCapMw) {
         st->gpu_stock_mw = rb;
     }
@@ -381,15 +390,16 @@ static void drop_fan_lease(DaemonState *st) {
     fan_policy_reset(&st->fan_policy);
 }
 
-static void restore_all(DaemonState *st, int clear_lease) {
-    (void)restore_fans_auto(st);
-    (void)restore_gpu_uncap(st);
+static int restore_all(DaemonState *st, int clear_lease) {
+    int ok = restore_fans_auto(st);
+    ok = restore_gpu_uncap(st) && ok;
     reset_gpu_override_tracking(st);
     if (clear_lease) {
         st->gpu_capped = 0;
         st->gpu_target_mw = 0;
         drop_fan_lease(st);
     }
+    return ok;
 }
 
 static void reapply_lease(DaemonState *st) {
@@ -474,6 +484,7 @@ static void watchdog_tick(DaemonState *st, int force) {
                     daemon_log_append(&g_log, "ERR",
                                       "gpu_cap_reapply_fail target_mw=%d actual_mw=%d",
                                       st->gpu_target_mw, gs.max_power_mw);
+                    (void)restore_gpu_uncap(st); /* the write may have taken effect all the same */
                     st->gpu_capped = 0;
                     st->gpu_target_mw = 0;
                     reset_gpu_override_tracking(st);
@@ -537,6 +548,13 @@ static void watchdog_tick(DaemonState *st, int force) {
     }
     double dt_s = (st->last_watchdog_ns != 0) ? (double)(now - st->last_watchdog_ns) / 1e9 : kWatchdogMs / 1e3;
     st->last_watchdog_ns = now;
+
+    if (!st->suspended && st->fan_restore_pending && (!st->fan_manual || st->fan_policy.system_has_fans)) {
+        (void)restore_fans_auto(st);
+    }
+    if (!st->suspended && st->gpu_restore_pending && !st->gpu_capped) {
+        (void)restore_gpu_uncap(st);
+    }
 
     /* The die sensors only matter while the user holds the fans. In Auto, macOS is in charge. */
     if (!st->suspended && st->fan_manual) {
@@ -732,9 +750,9 @@ static void handle_line(DaemonState *st, int fd, char *line) {
         return;
     }
     if (strcmp(line, "RESET") == 0) {
-        restore_all(st, 1);
-        daemon_log_append(&g_log, "INFO", "control_reset");
-        write_all(fd, "OK reset\n");
+        int ok = restore_all(st, 1);
+        daemon_log_append(&g_log, ok ? "INFO" : "ERR", "control_reset ok=%d", ok);
+        write_all(fd, ok ? "OK reset\n" : "ERR not everything went back to automatic, trying again\n");
         return;
     }
     if (strncmp(line, "SET ", 4) == 0) {
@@ -1231,7 +1249,7 @@ int main(int argc, char **argv) {
     }
 
     /* Clean start once we exclusively hold the daemon lock. */
-    restore_all(&st, 1);
+    (void)restore_all(&st, 1);
 
     pthread_t pwr_thr;
     int have_pwr_thr = (pthread_create(&pwr_thr, NULL, power_thread_main, NULL) == 0);
@@ -1306,7 +1324,7 @@ int main(int argc, char **argv) {
                     }
                     daemon_log_append(&g_log, "INFO", "system_sleep");
                     st.suspended = 1;
-                    restore_all(&st, 0);
+                    (void)restore_all(&st, 0);
                     if (seq != 0) {
                         (void)write(g_sleep_ack_pipe[1], &seq, 1);
                     }
@@ -1360,7 +1378,7 @@ int main(int argc, char **argv) {
                 client_fd = -1;
                 rx_len = 0;
                 daemon_log_append(&g_log, "INFO", "client_disconnect reason=eof");
-                restore_all(&st, 1);
+                (void)restore_all(&st, 1);
                 if (session_mode) {
                     /* Session-scoped helper exits cleanly when its app disconnects. */
                     break;
@@ -1374,7 +1392,7 @@ int main(int argc, char **argv) {
                         client_fd = -1;
                         rx_len = 0;
                         daemon_log_append(&g_log, "WARN", "client_disconnect reason=invalid_byte");
-                        restore_all(&st, 1);
+                        (void)restore_all(&st, 1);
                         if (session_mode) g_stop = 1;
                         break;
                     }
@@ -1390,7 +1408,7 @@ int main(int argc, char **argv) {
                         client_fd = -1;
                         rx_len = 0;
                         daemon_log_append(&g_log, "WARN", "client_disconnect reason=line_too_long");
-                        restore_all(&st, 1);
+                        (void)restore_all(&st, 1);
                         if (session_mode) g_stop = 1;
                         break;
                     }
@@ -1436,7 +1454,7 @@ int main(int argc, char **argv) {
     }
     close(listen_fd);
     (void)unlink(sock_path);
-    restore_all(&st, 1);
+    (void)restore_all(&st, 1);
     if (lock_fd >= 0) {
         (void)unlink(kDefaultLockPath);
     }

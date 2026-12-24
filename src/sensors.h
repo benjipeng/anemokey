@@ -33,13 +33,13 @@ typedef struct {
     double ane_bw_gbs;
 
     /* System Power & Thermals */
-    double total_power_w;
+    double total_power_w;    /* SMC PSTR: what the Mac itself uses, without battery charging */
     double screen_power_w;   /* SMC PDBR: built-in display backlight, about 8% under its effect on total power */
     double ssd_power_w;      /* SMC PHCR + PH0R: 0.1 W idle, about 4 W at 11 GB/s of reads */
     double soc_power_w;      /* SMC PHPC (instant SoC package power) */
     double palm_temp_c;
     double die_peak_temp_c;
-    int thermal_level; /* 0=Nominal, 1=Fair, 2=Serious, 3=Critical */
+    int thermal_level; /* 0=Nominal, 1=Moderate, 2=Heavy, 3=Trapping or worse, -1=not measured */
 
     /* Fans */
     unsigned fan_count;

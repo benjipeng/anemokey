@@ -48,8 +48,8 @@ FanAction fan_policy_step(FanPolicy *p, double peak_c, double system_rpm,
     }
 
     if (!p->system_has_fans) {
-        if (user_rpm >= max_rpm) {
-            return FAN_KEEP; /* macOS cannot ask for more than this */
+        if (user_rpm + kClearlyMoreRpm >= max_rpm) {
+            return FAN_KEEP; /* macOS cannot ask for clearly more than this */
         }
         if (p->missed_reads >= kConfirmTicks) {
             return hand_over(p); /* flying blind: macOS has its own sensors */

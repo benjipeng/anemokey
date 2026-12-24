@@ -602,7 +602,9 @@ struct PopoverView: View {
                 }
                 .frame(height: 20)
                 if model.fanHoldEnabled && vs.thermalOverride {
-                    Notice("The chip is hot, so macOS has the fans. Your speed returns once macOS wants less.")
+                    Notice(vs.diePeakTempC == nil
+                           ? "The temperature sensors aren't responding, so macOS has the fans. Your speed returns when they do."
+                           : "The chip is hot, so macOS has the fans. Your speed returns once macOS wants less.")
                 }
             }
             .font(.system(size: 12))

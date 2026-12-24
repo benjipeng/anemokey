@@ -638,7 +638,7 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
         .gpu_sram_power_w = NAN, .mem_used_gb = NAN, .mem_bw_gbs = NAN, .dram_power_w = NAN,
         .caches_power_w = NAN, .ane_bw_gbs = NAN, .total_power_w = NAN, .soc_power_w = NAN,
         .screen_power_w = NAN, .ssd_power_w = NAN, .palm_temp_c = NAN,
-        .die_peak_temp_c = NAN, .fan_rpm = {NAN, NAN},
+        .die_peak_temp_c = NAN, .fan_rpm = {NAN, NAN}, .thermal_level = -1,
     };
 
     out->mem_total_gb = s->mem_total_gb;
@@ -650,10 +650,7 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
     if (s->has_thermal_token) {
         uint64_t level = 0;
         if (notify_get_state(s->thermal_token, &level) == NOTIFY_STATUS_OK) {
-            if (level >= 30) out->thermal_level = 3;
-            else if (level >= 20) out->thermal_level = 2;
-            else if (level >= 10) out->thermal_level = 1;
-            else out->thermal_level = 0;
+            out->thermal_level = level < 3 ? (int)level : 3; /* OSThermalNotification.h, macOS scale */
         }
     }
 
@@ -668,9 +665,8 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
         int got_pstr = s->has_pstr && smc_read_flt_spec(s->smc_conn, &s->spec_pstr, &pstr) && isfinite(pstr) && pstr > 0.0;
         double soc = isfinite(out->soc_power_w) ? out->soc_power_w : 0.0;
         double total = 0.0;
-        if (got_pdtr && pdtr > 0.5 && pdtr >= soc * 0.8) {
-            total = pdtr;
-        } else if (got_pstr) {
+        /* PDTR is what the charger delivers, so it includes power going into the battery. */
+        if (got_pstr) {
             total = pstr;
         } else if (got_pdtr) {
             total = pdtr;

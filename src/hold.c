@@ -314,12 +314,12 @@ int anemokey_hold(const char *rpm_text, const char *gpu_watts_text) {
 
     if (want_gpu) {
         int32_t accepted = 0;
+        g_gpu_engaged = 1; /* before the write: it can take effect even when it reports an error */
         kern_return_t kr = gpu_set_power_cap_mw(g_agx, gpu_mw, &accepted);
         if (kr != KERN_SUCCESS) {
             fprintf(stderr, "set gpu cap %d mW: %s (0x%x)\n", gpu_mw, mach_error_string(kr), kr);
             return smc_is_privilege_error(kr) ? 2 : 1;
         }
-        g_gpu_engaged = 1;
         printf("set gpu_cap %d mW (accepted %d mW)\n", gpu_mw, accepted);
     }
 

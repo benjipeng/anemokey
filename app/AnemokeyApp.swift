@@ -185,7 +185,6 @@ final class TelemetryEngine: @unchecked Sendable {
     private var lastThermalLevel: Int = -1
     private var wasConnected: Bool = false
     private var wasBusy: Bool = false
-    private var ssdReader: OpaquePointer?
     private var ssdNextPollNs: UInt64 = 0
     private var ssd = SSDSnapshot()
     private var ssdAlertLoggedDay: String?
@@ -215,7 +214,6 @@ final class TelemetryEngine: @unchecked Sendable {
             sensors_destroy(s)
             sensors = nil
         }
-        ssd_close(ssdReader)
     }
 
     func setPopoverVisible(_ visible: Bool) {
@@ -323,8 +321,6 @@ final class TelemetryEngine: @unchecked Sendable {
                 }
                 readSSD()
                 saveSSD()
-                ssd_close(ssdReader)
-                ssdReader = nil
             }
         }
     }
@@ -387,14 +383,12 @@ final class TelemetryEngine: @unchecked Sendable {
     }
 
     private func readSSD() {
-        if ssdReader == nil {
-            ssdReader = ssd_open()
-        }
+        /* The drive serves one SMART client at a time, so let go after each reading. */
+        let reader = ssd_open()
+        defer { ssd_close(reader) }
         var health = SsdHealth()
-        guard ssd_read(ssdReader, &health) != 0 else {
-            /* Reopen on the next poll. The tracker keeps its last good value and catches up then. */
-            ssd_close(ssdReader)
-            ssdReader = nil
+        guard ssd_read(reader, &health) != 0 else {
+            /* The tracker keeps its last good value and catches up on the next poll. */
             ssdLastRead = nil
             ssd = SSDSnapshot(summary: ssd.summary)
             return
@@ -727,7 +721,8 @@ final class TelemetryEngine: @unchecked Sendable {
             let gpuCapped = dStatus?.gpuCapped ?? false
             let fanManual = (sample.fan_mode.0 != 0 || sample.fan_mode.1 != 0)
 
-            let barState = overrideFlag ? 2 : ((gpuCapped || fanManual) ? 1 : 0)
+            /* Without a temperature the handover means dead sensors, not heat. */
+            let barState = overrideFlag && sample.die_peak_temp_c.isFinite ? 2 : ((gpuCapped || fanManual) ? 1 : 0)
             let lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
             watchGpuLimit(sample: sample, status: dStatus, lowPowerMode: lowPowerMode)
             let menuBar = MenuBarData(
@@ -821,7 +816,7 @@ final class MonitorModel: ObservableObject {
         let lo = Int(latestViewState.fanMinRpm.rounded(.up))
         let hi = Int(latestViewState.fanMaxRpm.rounded(.down))
         let snapped = Int((fanSliderRpm / 100.0).rounded()) * 100
-        return min(max(snapped, lo), hi)
+        return snapped + 50 > hi ? hi : max(snapped, lo)   // the maximum is not a round number
     }
 
     static let customGpuChoice = "custom"
@@ -1248,6 +1243,8 @@ final class MonitorModel: ObservableObject {
                 }
                 if let resp, resp.hasPrefix("OK") {
                     self.setIfChanged(\.statusNote, "")
+                } else if let resp {
+                    self.setIfChanged(\.statusNote, resp)
                 } else {
                     self.setIfChanged(\.statusNote, busy ? "Session busy" : "Session not unlocked")
                 }
