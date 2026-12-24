@@ -98,7 +98,6 @@ typedef struct {
     FanPolicy fan_policy;
     double fan_system_rpm; /* macOS's target at the last tick while it had the fans */
     int suspended;
-    double last_die_peak_c;
     uint64_t last_watchdog_ns;
     uint64_t last_gpu_watchdog_ns;
 } DaemonState;
@@ -539,13 +538,12 @@ static void watchdog_tick(DaemonState *st, int force) {
     double dt_s = (st->last_watchdog_ns != 0) ? (double)(now - st->last_watchdog_ns) / 1e9 : kWatchdogMs / 1e3;
     st->last_watchdog_ns = now;
 
-    double peak = NAN;
-    if (st->sensors != NULL && sensors_read_die_peak_c(st->sensors, &peak)) {
-        st->last_die_peak_c = peak;
-    } else {
-        peak = NAN;
-    }
+    /* The die sensors only matter while the user holds the fans. In Auto, macOS is in charge. */
     if (!st->suspended && st->fan_manual) {
+        double peak = NAN;
+        if (st->sensors == NULL || !sensors_read_die_peak_c(st->sensors, &peak)) {
+            peak = NAN;
+        }
         FanPolicy *fp = &st->fan_policy;
         double held_s = fp->since_s + dt_s;
         st->fan_system_rpm = fp->system_has_fans ? system_fan_target(st) : NAN;
@@ -669,7 +667,7 @@ static void handle_status(DaemonState *st, int fd) {
         "\"gpu_capped\":%d,\"gpu_target_mw\":%d,\"gpu_overridden\":%d,"
         "\"fan_mode\":%u,\"fan_manual\":%d,"
         "\"fan_target_rpm\":%d,\"fan0_rpm\":%.1f,\"fan1_rpm\":%.1f,"
-        "\"fan_min_rpm\":%.0f,\"fan_max_rpm\":%.0f,\"die_peak_c\":%.1f,"
+        "\"fan_min_rpm\":%.0f,\"fan_max_rpm\":%.0f,"
         "\"thermal_override\":%d,\"log_seq\":%llu}\n",
         gs.max_power_mw,
         st->gpu_stock_mw,
@@ -684,7 +682,6 @@ static void handle_status(DaemonState *st, int fd) {
         f_rpm[1],
         (double)st->fan_min_rpm,
         (double)st->fan_max_rpm,
-        st->last_die_peak_c,
         st->fan_policy.system_has_fans,
         (unsigned long long)daemon_log_head_seq(&g_log));
     write_all(fd, resp);
@@ -966,7 +963,6 @@ static int init_hardware(DaemonState *st) {
         cleanup_hardware(st);
         return 0;
     }
-    (void)sensors_read_die_peak_c(st->sensors, &st->last_die_peak_c);
     return 1;
 }
 

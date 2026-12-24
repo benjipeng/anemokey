@@ -48,10 +48,11 @@ struct HistorySample: Sendable, Equatable {
     let cpuW: Double?
     let gpuW: Double?
     let memoryW: Double?
+    let screenW: Double?
 
-    /* What is left after the measured parts: display, SSD, wireless, and conversion losses. */
+    /* What is left after the measured parts: moving data inside the chip, SSD, wireless, losses. */
     var restW: Double? {
-        totalW.map { max(0, $0 - (cpuW ?? 0) - (gpuW ?? 0) - (memoryW ?? 0)) }
+        totalW.map { max(0, $0 - (cpuW ?? 0) - (gpuW ?? 0) - (memoryW ?? 0) - (screenW ?? 0)) }
     }
 }
 
@@ -86,6 +87,7 @@ struct SnapshotUpdate: Sendable {
     let memTotalGb: Double
     let memBwGbs: Double?
     let dramPowerW: Double?
+    let screenPowerW: Double?
     let totalPowerW: Double?
     let palmTempC: Double?
     let diePeakTempC: Double?
@@ -119,6 +121,7 @@ struct TelemetryViewState: Equatable {
     var memTotalGb: Double = 128
     var memBwGbs: Double?
     var dramPowerW: Double?
+    var screenPowerW: Double?
 
     var totalPowerW: Double?
     var palmTempC: Double?
@@ -226,6 +229,25 @@ final class TelemetryEngine: @unchecked Sendable {
         }
     }
 
+    private func schedule(_ t: DispatchSourceTimer, displayAsleep: Bool) {
+        if displayAsleep {
+            t.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(2))
+        } else {
+            t.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+        }
+    }
+
+    /* Nobody can see the numbers while the display is off, so read them every 10 s instead of every
+       second. Fan and GPU limits are held by the helper and SSD totals by the drive itself. */
+    func setDisplayAsleep(_ asleep: Bool) {
+        ioQueue.async { [weak self] in
+            guard let self, !self.isStopped, let t = self.timer else { return }
+            self.gpuWatch = GpuLimitWatch()   // its window assumes one reading per second
+            self.schedule(t, displayAsleep: asleep)
+            if !asleep { self.pollOnce() }
+        }
+    }
+
     func start(onInitialCheck: @escaping @Sendable (Bool, Bool) -> Void) {
         ioQueue.async { [weak self] in
             guard let self else { return }
@@ -241,7 +263,7 @@ final class TelemetryEngine: @unchecked Sendable {
             onInitialCheck(connected, busy)
         }
         let t = DispatchSource.makeTimerSource(queue: ioQueue)
-        t.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(100))
+        schedule(t, displayAsleep: false)
         t.setEventHandler { [weak self] in
             self?.pollOnce()
         }
@@ -722,6 +744,7 @@ final class TelemetryEngine: @unchecked Sendable {
                 memTotalGb: sample.mem_total_gb > 0 ? sample.mem_total_gb : 128.0,
                 memBwGbs: measured(sample.mem_bw_gbs),
                 dramPowerW: measured(sample.dram_power_w),
+                screenPowerW: measured(sample.screen_power_w),
                 totalPowerW: measured(sample.total_power_w),
                 palmTempC: measured(sample.palm_temp_c),
                 diePeakTempC: measured(sample.die_peak_temp_c),
@@ -775,6 +798,7 @@ final class MonitorModel: ObservableObject {
     private var syncedFromDaemonOnce: Bool = false
     private var pendingCommands: Int = 0
     private var ssdAlertSeenDay: String?
+    private var isDisplayAsleep: Bool = false
 
     var hasValidFanRange: Bool {
         latestViewState.hasValidFanRange
@@ -840,6 +864,13 @@ final class MonitorModel: ObservableObject {
             viewState = latestViewState
             acknowledgeSSDAlertIfVisible()
         }
+    }
+
+    /* The charts are one reading per second, so they restart after the display has been off. */
+    func setDisplayAsleep(_ asleep: Bool) {
+        isDisplayAsleep = asleep
+        latestViewState.history.removeAll()
+        engine?.setDisplayAsleep(asleep)
     }
 
     /* Opening the popover shows the details, so the menu bar stops flagging that day. */
@@ -1112,6 +1143,7 @@ final class MonitorModel: ObservableObject {
         next.memTotalGb = u.memTotalGb
         next.memBwGbs = u.memBwGbs
         next.dramPowerW = u.dramPowerW
+        next.screenPowerW = u.screenPowerW
         next.totalPowerW = u.totalPowerW
         next.palmTempC = u.palmTempC
         next.diePeakTempC = u.diePeakTempC
@@ -1121,8 +1153,11 @@ final class MonitorModel: ObservableObject {
         next.ssd = u.ssd
         next.apps = u.apps
         next.swapBytes = u.swapBytes
-        next.history.append(HistorySample(
-            totalW: u.totalPowerW, cpuW: u.cpuPowerW, gpuW: u.gpuPowerW, memoryW: u.dramPowerW))
+        if !isDisplayAsleep {
+            next.history.append(HistorySample(
+                totalW: u.totalPowerW, cpuW: u.cpuPowerW, gpuW: u.gpuPowerW, memoryW: u.dramPowerW,
+                screenW: u.screenPowerW))
+        }
         if next.history.count > Self.maxHistoryCount {
             next.history.removeFirst(next.history.count - Self.maxHistoryCount)
         }
@@ -1353,6 +1388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var hostingController: NSHostingController<PopoverView>?
     private var lastMenuBarKey: MenuBarRenderKey?
     private var loads: [LoadSample] = []
+    private var isDisplayAsleep: Bool = false
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
     private let model = MonitorModel()
@@ -1404,7 +1440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
 
         model.onStatusBarUpdate = { [weak self] data in
-            guard let self, let btn = self.statusItem.button else { return }
+            guard let self, !self.isDisplayAsleep, let btn = self.statusItem.button else { return }
             let appearance = btn.effectiveAppearance
             self.loads.append(LoadSample(cpu: data.cpuPct, gpu: data.gpuPct))
             self.loads.removeFirst(max(0, self.loads.count - kMenuBarPlotSeconds))
@@ -1416,6 +1452,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             btn.image = makeMenuBarImage(data: data, loads: self.loads, appearance: appearance)
             btn.toolTip = menuBarDescription(data)
             btn.setAccessibilityLabel(menuBarDescription(data))
+        }
+        for (name, asleep) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isDisplayAsleep = asleep
+                    self.loads.removeAll()
+                    self.model.setDisplayAsleep(asleep)
+                }
+            }
         }
         model.start()
     }

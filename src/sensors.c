@@ -79,6 +79,7 @@ struct AnemokeySensors {
     SmcKeySpec spec_phpc;
     SmcKeySpec spec_ps2b;
     SmcKeySpec spec_pzd1;
+    SmcKeySpec spec_pdbr;
     SmcKeySpec spec_ts0p;
     SmcKeySpec spec_ts1p;
     int has_pstr;
@@ -86,6 +87,7 @@ struct AnemokeySensors {
     int has_phpc;
     int has_ps2b;
     int has_pzd1;
+    int has_pdbr;
     int has_ts0p;
     int has_ts1p;
 
@@ -174,6 +176,7 @@ static void discover_smc_keys(AnemokeySensors *s) {
     s->has_phpc = lookup_flt_spec(s, keys, count, "PHPC", &s->spec_phpc);
     s->has_ps2b = lookup_flt_spec(s, keys, count, "PS2b", &s->spec_ps2b);
     s->has_pzd1 = lookup_flt_spec(s, keys, count, "PZD1", &s->spec_pzd1);
+    s->has_pdbr = lookup_flt_spec(s, keys, count, "PDBR", &s->spec_pdbr);
     s->has_ts0p = lookup_flt_spec(s, keys, count, "Ts0P", &s->spec_ts0p);
     s->has_ts1p = lookup_flt_spec(s, keys, count, "Ts1P", &s->spec_ts1p);
 
@@ -402,11 +405,15 @@ static double parse_leading_double(const char *label) {
     return (end != label && v > 0.0) ? v : 0.0;
 }
 
-/* Compute residency-weighted sum over PMP0 histogram bins.
-   Bin 0 represents [0, upper0) where idle/low-load samples concentrate near the
-   bottom of the bucket, so we weight bin 0 at 0.25 * upper0 and higher bins at
-   their midpoint 0.5 * (prev_upper + upper). */
-static double hist_weighted_sum(CFDictionaryRef item, int64_t *res_sum_out) {
+/* Residency-weighted sum over PMP0 histogram bins. Higher bins count at their midpoint. The first
+   bin starts at zero, so where readings sit inside it depends on the channel:
+   - Bandwidth idles near the bottom of a wide bin, so it counts at 0.25 of the upper edge.
+   - CPU power counts at the midpoint. A cluster held at its lowest clock puts every reading in the
+     0..2 W bin; at 0.25 that read 1.7 W where powermetrics measured 3.7 W (M5 Max, 27.3.1). */
+static const double kFirstBinBandwidth = 0.25;
+static const double kFirstBinPower = 0.5;
+
+static double hist_weighted_sum(CFDictionaryRef item, double first_bin, int64_t *res_sum_out) {
     int32_t n = IOReportStateGetCount(item);
     double acc = 0.0;
     double prev_upper = 0.0;
@@ -417,7 +424,7 @@ static double hist_weighted_sum(CFDictionaryRef item, int64_t *res_sum_out) {
         double upper = parse_leading_double(lbl);
         int64_t res = IOReportStateGetResidency(item, k);
         if (upper > 0.0) {
-            double weight = (prev_upper == 0.0) ? (0.25 * upper) : (0.5 * (prev_upper + upper));
+            double weight = (prev_upper == 0.0) ? (first_bin * upper) : (0.5 * (prev_upper + upper));
             if (res > 0) {
                 acc += (double)res * weight;
                 res_sum += res;
@@ -619,7 +626,7 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
         .cpu_usage_pct = NAN, .cpu_temp_c = NAN, .cpu_peak_temp_c = NAN, .cpu_power_w = NAN,
         .gpu_usage_pct = NAN, .gpu_temp_c = NAN, .gpu_peak_temp_c = NAN, .gpu_power_w = NAN,
         .gpu_sram_power_w = NAN, .mem_used_gb = NAN, .mem_bw_gbs = NAN, .dram_power_w = NAN,
-        .ane_bw_gbs = NAN, .total_power_w = NAN, .soc_power_w = NAN, .palm_temp_c = NAN,
+        .ane_bw_gbs = NAN, .total_power_w = NAN, .soc_power_w = NAN, .screen_power_w = NAN, .palm_temp_c = NAN,
         .die_peak_temp_c = NAN, .fan_rpm = {NAN, NAN},
     };
 
@@ -666,6 +673,9 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
         }
         if (s->has_pzd1 && smc_read_flt_spec(s->smc_conn, &s->spec_pzd1, &p) && isfinite(p) && p >= 0.0) {
             out->dram_power_w = p;
+        }
+        if (s->has_pdbr && smc_read_flt_spec(s->smc_conn, &s->spec_pdbr, &p) && isfinite(p) && p >= 0.0) {
+            out->screen_power_w = p;
         }
 
         int read_slow = (s->temp_stride <= 1 || !s->has_cached_slow || (s->sample_tick % s->temp_stride) == 0);
@@ -824,18 +834,18 @@ int sensors_sample(AnemokeySensors *s, TelemetrySample *out) {
                     } else if (fmt == 2 && strcmp(grp, "PMP0") == 0) {
                         if (strcmp(subg, "DCS BW") == 0 && strcmp(chn, "AMCC RD+WR") == 0) {
                             saw_amcc = 1;
-                            amcc_bw_weighted = hist_weighted_sum(item, &amcc_ticks);
+                            amcc_bw_weighted = hist_weighted_sum(item, kFirstBinBandwidth, &amcc_ticks);
                         } else if (strcmp(subg, "DCS BW") == 0 &&
                                    (strcmp(chn, "ANE L0 RD+WR") == 0 || strcmp(chn, "ANE L1 RD+WR") == 0)) {
                             saw_ane = 1;
-                            ane_bw_weighted += hist_weighted_sum(item, NULL);
+                            ane_bw_weighted += hist_weighted_sum(item, kFirstBinBandwidth, NULL);
                         } else if (strcmp(subg, "Energy") == 0 &&
                                    (strcmp(chn, "MACC0") == 0 || strcmp(chn, "MACC0 SRAM") == 0 ||
                                     strcmp(chn, "MACC1") == 0 || strcmp(chn, "MACC1 SRAM") == 0 ||
                                     strcmp(chn, "PACC") == 0 || strcmp(chn, "PACC SRAM") == 0)) {
                             int64_t res = 0;
                             saw_cpu = 1;
-                            cpu_w_weighted += hist_weighted_sum(item, &res);
+                            cpu_w_weighted += hist_weighted_sum(item, kFirstBinPower, &res);
                             if (res > cpu_max_ticks) cpu_max_ticks = res;
                         }
                     }

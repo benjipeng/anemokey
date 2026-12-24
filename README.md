@@ -12,13 +12,15 @@ Combines three hardware interfaces without kernel extensions, without disabling 
 ## Reading the Numbers
 
 - A value that cannot be measured shows as `–` in the app and `null` in `--json`, never as zero. Failed sensors are retried every 30 seconds.
-- **CPU watts are an estimate** (marked `~`). The same four-thread load has read anywhere from about 1 W to 7 W. "Rest of the Mac" is the total minus the measured parts, so it inherits that error.
+- **CPU watts** are good to about 1 W, so they show without decimals. Checked against `powermetrics` on an M5 Max (macOS 27.3.1) from idle to all cores busy, with Low Power Mode on and off. The least certain case is a CPU held at its lowest clock while the GPU uses the power budget: it read 2.7 W where `powermetrics` had shown 3.7 W. "Data movement, SSD, other" is the total minus the measured parts, so it inherits that error.
+- **Screen watts** (SMC `PDBR`) cover the built-in backlight only. Going from full to minimum brightness moved the key by 4.4 W and the whole-Mac total by 4.75 W, so it reads about 8% low; the difference lands in the last row. The backlight dims by zone, so a white page draws more than a dark one at the same brightness.
 - **The GPU limit** is an average, not a ceiling: single seconds can overshoot. The popover warns only when the 10 second average exceeds the limit by more than 10% (at least 1 W). macOS sometimes moves the ceiling by itself; each time, a `gpu_limit_context` line in `~/Library/Logs/Anemokey/anemokey.log` records what the Mac was doing.
 - **Busiest apps** covers your own processes, with helpers added together. CPU is a share of the whole Mac. Processes that start and finish between two samples (2 s) are missed.
 - **SSD writes** come from the drive's counter, so writes made while Anemokey is closed still count. If that stretch crosses midnight it is reported separately, because it cannot be split by day.
 - The menu bar shows total watts and the last 40 seconds of load: CPU rises above the line, GPU falls below it. Each half is green below 50%, orange from 50%, and pink from 80%, averaged over 5 seconds. Hover for the percentages.
 - Total watts turn yellow while Low Power Mode is on, because it lowers every power reading. In the menu bar, blue (a GPU limit or fan speed is held) takes precedence.
 - The menu bar shows `SSD!` when one day's writes pass 500 GB or three times your median day, whichever is higher. The median needs seven fully counted days. Opening the popover clears the flag for that day.
+- With the display off, the app reads every 10 seconds instead of every second and stops drawing. The helper reads temperatures only while you hold the fans.
 - Anemokey keeps its own writes small: the SSD history is one file of a few KB, saved at most hourly, at midnight, and on quit; the event log is capped at 768 KB.
 
 ## Zero-Install Session Mode (Default)

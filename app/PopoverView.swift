@@ -3,12 +3,13 @@ import SwiftUI
 
 /* The popover answers one question first: where are the watts going? One stacked chart shows it
    over time, and the table under it is also the chart's legend, in the same top-to-bottom order.
-   Colours follow the app icon's blue, amber, and teal, checked for colour-blind separation. Every
-   colour is paired with a label; the ones used for text are deeper. */
+   Colours follow the app icon's blue, amber, and teal, plus pink for the screen. Colours used for
+   text are deeper. */
 enum Ink {
     static let cpu = adaptive(0x2388F2, 0x3F9BFF)
     static let gpu = adaptive(0xFF8330, 0xF0762A)
     static let memory = adaptive(0x00B796, 0x0FB392)
+    static let screen = adaptive(0xE0559A, 0xE0609F)
     static let ssd = adaptive(0x7A5AF0, 0x9B82FF)
     static let rest = adaptive(0xDADDE1, 0x4A4E54)
     static let warning = adaptive(0xC2410C, 0xFF9F2E)
@@ -41,7 +42,7 @@ private enum Format {
     static let missing = "–"
 
     static func watts(_ v: Double?) -> String { v.map { String(format: "%.1f W", $0) } ?? missing }
-    static func roughWatts(_ v: Double?) -> String { v.map { String(format: "~%.0f W", $0) } ?? missing }
+    static func wholeWatts(_ v: Double?) -> String { v.map { String(format: "%.0f W", $0) } ?? missing }
     static func percent(_ v: Double?) -> String { v.map { String(format: "%.0f%%", $0) } ?? missing }
     static func degrees(_ v: Double?) -> String { v.map { String(format: "%.0f°", $0) } ?? missing }
 
@@ -91,7 +92,7 @@ private struct PowerChart: View {
                 let x = CGFloat(first + i) * step
                 let faded = secondsAgo != nil && secondsAgo != history.count - 1 - i
                 var y = size.height
-                for (watts, color) in [(rest, Ink.rest), (s.memoryW ?? 0, Ink.memory),
+                for (watts, color) in [(rest, Ink.rest), (s.screenW ?? 0, Ink.screen), (s.memoryW ?? 0, Ink.memory),
                                        (s.gpuW ?? 0, Ink.gpu), (s.cpuW ?? 0, Ink.cpu)] {
                     let h = CGFloat(watts) * scale
                     guard h > 0.25 else { continue }
@@ -323,8 +324,8 @@ struct PopoverView: View {
         let live = past == nil
         return VStack(spacing: 3) {
             row(Ink.cpu, "CPU", load: Format.percent(vs.cpuPct), temp: Format.degrees(vs.cpuTempC),
-                power: Format.roughWatts(live ? vs.cpuPowerW : past?.cpuW), live: live)
-                .help("CPU watts are an estimate. macOS's counter for it is not reliable on this chip.")
+                power: Format.wholeWatts(live ? vs.cpuPowerW : past?.cpuW), live: live)
+                .help("Good to about 1 W. macOS lowers the clocks in Low Power Mode or when the GPU is busy, so the same work can draw far less.")
             row(Ink.gpu, "GPU", load: Format.percent(vs.gpuPct), temp: Format.degrees(vs.gpuTempC),
                 power: Format.watts(live ? vs.gpuPowerW : past?.gpuW), live: live)
             row(Ink.memory, "Memory",
@@ -340,9 +341,12 @@ struct PopoverView: View {
             .opacity(live ? 1 : 0.4)
             .padding(.leading, 14)
             .padding(.top, -2)
-            row(Ink.rest, "Rest of the Mac", load: nil, temp: nil,
-                power: Format.roughWatts((live ? vs.history.last : past)?.restW), live: live)
-                .help("Display, SSD, wireless, and power conversion: the total minus the rows above.")
+            row(Ink.screen, "Screen", load: nil, temp: nil,
+                power: Format.watts(live ? vs.screenPowerW : past?.screenW), live: live)
+                .help("The backlight of the built-in display. It rises with brightness and with how much of the screen is light.")
+            row(Ink.rest, "Data movement, SSD, other", load: nil, temp: nil,
+                power: Format.wholeWatts((live ? vs.history.last : past)?.restW), live: live)
+                .help("The total minus the rows above. Under load, most of it is the chip moving data to and from memory. The rest is the SSD, wireless, and power conversion.")
         }
         .font(.system(size: 12))
         .monospacedDigit()

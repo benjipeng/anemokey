@@ -12,7 +12,7 @@ typedef struct {
     double cpu_usage_pct;
     double cpu_temp_c;
     double cpu_peak_temp_c;
-    double cpu_power_w; /* Estimate. Readings under the same load have varied several-fold. */
+    double cpu_power_w; /* From a power histogram with 2 W bins: good to about 1 W, coarse when nearly idle. */
 
     /* GPU */
     double gpu_usage_pct;
@@ -33,6 +33,7 @@ typedef struct {
 
     /* System Power & Thermals */
     double total_power_w;
+    double screen_power_w;   /* SMC PDBR: built-in display backlight, about 8% under its effect on total power */
     double soc_power_w;      /* SMC PHPC (instant SoC package power) */
     double palm_temp_c;
     double die_peak_temp_c;
