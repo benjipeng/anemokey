@@ -451,7 +451,7 @@ struct PopoverView: View {
         let apps = (heldApps ?? live).top[appSort] ?? []
         return VStack(spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
-                Text(appSort == .load ? "Busiest apps" : "Apps by \(appSort == .memory ? "memory" : appSort.rawValue.uppercased())")
+                sortHeader("Busiest apps", .load, help: "Sort by CPU plus GPU.")
                     .font(.system(size: 12, weight: .medium))
                 Spacer(minLength: 6)
                 sortHeader("CPU", .cpu, width: 40)
@@ -476,18 +476,18 @@ struct PopoverView: View {
         }
     }
 
-    /* Click a column to sort by it, and again to go back to CPU plus GPU. */
-    private func sortHeader(_ title: String, _ sort: AppSort, width: CGFloat) -> some View {
+    /* The title sorts by CPU plus GPU, a column by itself. The one in use is underlined. */
+    private func sortHeader(_ title: String, _ sort: AppSort, width: CGFloat? = nil, help: String? = nil) -> some View {
         let active = appSort == sort
-        return Button { appSort = active ? .load : sort } label: {
+        return Button { appSort = sort } label: {
             Group {
-                if active { Text(title).fontWeight(.semibold).underline() } else { Text(title).quiet() }
+                if active || sort == .load { Text(title).underline(active) } else { Text(title).quiet() }
             }
             .frame(width: width, alignment: .trailing)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(active ? "Sort by CPU plus GPU again." : "Sort by \(title).")
+        .help(help ?? "Sort by \(title).")
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
