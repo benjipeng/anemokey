@@ -1519,8 +1519,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func moveToWindow() {
+        let place = popover.contentViewController.flatMap { content in
+            content.view.window?.convertToScreen(content.view.convert(content.view.bounds, to: nil))
+        }
         popover.performClose(nil)
-        monitorWindow.show()
+        monitorWindow.show(over: place)
     }
 
     /* While the window is open the menu bar item brings it forward, so there is only ever one view. */
