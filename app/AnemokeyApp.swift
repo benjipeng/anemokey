@@ -782,7 +782,7 @@ final class TelemetryEngine: @unchecked Sendable {
 final class MonitorModel: ObservableObject {
     static let maxHistoryCount = 90
 
-    /* Consolidated read-only telemetry snapshot; mutated ONLY while popover is open
+    /* Consolidated read-only telemetry snapshot; mutated ONLY while the popover or window shows
        (0 objectWillChange fires/sec while closed, 1/sec while open). */
     @Published private(set) var viewState = TelemetryViewState()
 
@@ -1404,6 +1404,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
     private let model = MonitorModel()
+    private lazy var monitorWindow = MonitorWindow(model: model) { [weak self] in
+        guard let self else { return }
+        self.updateVisibility(popoverOpen: self.popover.isShown)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let bid = Bundle.main.bundleIdentifier {
@@ -1415,6 +1419,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         NSApp.setActivationPolicy(.accessory)
+
+        /* A menu bar app shows no menus, but this is what makes Command-W close the window. */
+        let windowMenu = NSMenu()
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let windowItem = NSMenuItem()
+        windowItem.submenu = windowMenu
+        NSApp.mainMenu = NSMenu()
+        NSApp.mainMenu?.addItem(windowItem)
 
         /* Install a caught no-op handler (not SIG_IGN) so execve() resets SIGTERM/SIGINT
            to SIG_DFL in child auth helpers (/usr/bin/script, osascript) while GCD signal
@@ -1487,7 +1499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        model.setPopoverVisible(false)
+        updateVisibility(popoverOpen: false)
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.popover.isShown else { return }
             self.popover.contentViewController = nil
@@ -1495,13 +1507,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    private func updateVisibility(popoverOpen: Bool) {
+        let visible = popoverOpen || monitorWindow.isVisible
+        if visible != model.isPopoverVisible { model.setPopoverVisible(visible) }
+    }
+
+    private func moveToWindow() {
+        popover.performClose(nil)
+        monitorWindow.show()
+    }
+
+    /* While the window is open the menu bar item brings it forward, so there is only ever one view. */
     @objc private func togglePopover(_ sender: AnyObject?) {
         guard let btn = statusItem.button else { return }
-        if popover.isShown {
+        if monitorWindow.isOpen {
+            monitorWindow.show()
+        } else if popover.isShown {
             popover.performClose(sender)
         } else {
             model.setPopoverVisible(true)
-            let host = NSHostingController(rootView: PopoverView(model: model))
+            let host = NSHostingController(rootView: PopoverView(model: model, onOpenWindow: { [weak self] in self?.moveToWindow() }))
             host.sizingOptions = [.preferredContentSize]
             hostingController = host
             popover.contentViewController = host

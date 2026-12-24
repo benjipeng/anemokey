@@ -44,6 +44,8 @@ private enum Format {
 
     static func watts(_ v: Double?) -> String { v.map { String(format: "%.1f W", $0) } ?? missing }
     static func wholeWatts(_ v: Double?) -> String { v.map { String(format: "%.0f W", $0) } ?? missing }
+    static func bareWatts(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? missing }
+    static func bareWholeWatts(_ v: Double?) -> String { v.map { String(format: "%.0f", $0) } ?? missing }
     static func percent(_ v: Double?) -> String { v.map { String(format: "%.0f%%", $0) } ?? missing }
     static func degrees(_ v: Double?) -> String { v.map { String(format: "%.0f°", $0) } ?? missing }
 
@@ -51,6 +53,14 @@ private enum Format {
         let gb = Double(v) / 1e9
         if gb >= 1000 { return String(format: "%.1f TB", gb / 1000) }
         return String(format: gb < 10 ? "%.1f GB" : "%.0f GB", gb)
+    }
+
+    /* "No swap  6 GB/s  20 GB". Under 50 MB of swap is leftover, not pressure. */
+    static func memory(usedGb: Double?, bandwidthGbs: Double?, swap: UInt64?) -> String {
+        [swap.map { $0 < 50_000_000 ? "No swap" : "Swap \(bytes($0))" },
+         bandwidthGbs.map { String(format: "%.0f GB/s", $0) },
+         usedGb.map { String(format: "%.0f GB", $0) } ?? missing]
+            .compactMap { $0 }.joined(separator: "  ")
     }
 
     static func rate(_ v: Double?) -> String {
@@ -246,6 +256,7 @@ private struct Notice: View {
 
 struct PopoverView: View {
     @ObservedObject var model: MonitorModel
+    var onOpenWindow: (() -> Void)?   // nil when this already is the window
     @State private var secondsAgo: Int?
 
     var body: some View {
@@ -331,32 +342,24 @@ struct PopoverView: View {
             row(Ink.gpu, "GPU", load: Format.percent(vs.gpuPct), temp: Format.degrees(vs.gpuTempC),
                 power: Format.watts(live ? vs.gpuPowerW : past?.gpuW), live: live)
                 .help("macOS estimates this, and the estimate runs low for some kinds of work, including running models. Use the total to judge a job.")
-            row(Ink.memory, "Memory",
-                load: vs.memUsedGb.map { String(format: "%.0f of %.0f GB", $0, vs.memTotalGb) } ?? Format.missing, temp: nil,
-                power: Format.watts(live ? vs.dramPowerW : past?.memoryW), live: live)
-                .help("The watts are most likely a macOS estimate. They rise with how much data moves.")
-            HStack {
-                Text(vs.swapBytes.map { $0 < 50_000_000 ? "No swap in use" : "\(Format.bytes($0)) swapped to SSD" } ?? "Swap unavailable")
-                Spacer()
-                Text(vs.memBwGbs.map { String(format: "moving ~%.0f GB/s", $0) } ?? "")
+            row(Ink.memory, "Memory", load: Format.memory(usedGb: vs.memUsedGb, bandwidthGbs: vs.memBwGbs, swap: vs.swapBytes),
+                temp: nil, power: Format.watts(live ? vs.dramPowerW : past?.memoryW), live: live)
+                .help("Swap, current bandwidth (reads plus writes, approximate), and memory in use. The watts are most likely a macOS estimate and rise with bandwidth.")
+            HStack(spacing: 0) {
+                small(Ink.caches, "Caches", Format.bareWholeWatts(live ? vs.cachesPowerW : past?.cachesW))
+                    .help("Caches, the memory controller, and the links between them: what macOS counts for moving data around the chip. Running models raises it.")
+                Spacer(minLength: 4)
+                small(Ink.screen, "Screen", Format.bareWatts(live ? vs.screenPowerW : past?.screenW))
+                    .help("The backlight of the built-in display. It rises with brightness and with how much of the screen is light.")
+                Spacer(minLength: 4)
+                small(Ink.ssd, "SSD", Format.bareWatts(live ? vs.ssdPowerW : past?.ssdW))
+                    .help("Close to zero when idle, about 4 W at full speed.")
+                Spacer(minLength: 4)
+                small(Ink.rest, "Other", Format.wholeWatts((live ? vs.history.last : past)?.restW))
+                    .help("The total minus everything else here. It covers the logic board, wireless, and power conversion, plus whatever macOS leaves out when it estimates the chip. Expect a few watts at idle and up to about 8 W when the GPU is busy.")
             }
-            .font(.system(size: 10))
-            .foregroundStyle(.secondary)
-            .opacity(live ? 1 : 0.4)
-            .padding(.leading, 14)
-            .padding(.top, -2)
-            row(Ink.caches, "Caches, memory controller", load: nil, temp: nil,
-                power: Format.wholeWatts(live ? vs.cachesPowerW : past?.cachesW), live: live)
-                .help("What macOS counts for moving data around the chip. Running models raises it.")
-            row(Ink.screen, "Screen", load: nil, temp: nil,
-                power: Format.watts(live ? vs.screenPowerW : past?.screenW), live: live)
-                .help("The backlight of the built-in display. It rises with brightness and with how much of the screen is light.")
-            row(Ink.ssd, "SSD", load: nil, temp: nil,
-                power: Format.watts(live ? vs.ssdPowerW : past?.ssdW), live: live)
-                .help("Close to zero when idle, about 4 W at full speed.")
-            row(Ink.rest, "Not itemized", load: nil, temp: nil,
-                power: Format.wholeWatts((live ? vs.history.last : past)?.restW), live: live)
-                .help("The total minus the rows above. It covers the logic board, wireless, and power conversion, plus whatever macOS leaves out when it estimates the chip. Expect a few watts at idle and up to about 8 W when the GPU is busy.")
+            .font(.system(size: 11))
+            .padding(.top, 2)
         }
         .font(.system(size: 12))
         .monospacedDigit()
@@ -404,15 +407,28 @@ struct PopoverView: View {
             Text(name)
             Spacer(minLength: 8)
             Group {
-                if let load { Text(load) }
-                /* Memory has no temperature sensor; its wider load figure uses that column. */
+                /* Memory packs three figures in here, so a long one shrinks before it is cut off. */
+                if let load { Text(load).font(.system(size: temp == nil ? 11 : 12)).minimumScaleFactor(0.8) }
+                /* Memory has no temperature sensor; its load figures use that column too. */
                 if let temp { Text(temp).frame(width: 38, alignment: .trailing) }
             }
             .foregroundStyle(.secondary)
             .opacity(live ? 1 : 0.4)   // only watts are kept in the history
-            Text(power).frame(width: 54, alignment: .trailing)
+            Text(power).frame(width: 48, alignment: .trailing)
         }
         .lineLimit(1)
+        .accessibilityElement(children: .combine)
+    }
+
+    /* The minor consumers share one line, with the unit once at its end. */
+    private func small(_ color: Color, _ name: String, _ power: String) -> some View {
+        HStack(spacing: 4) {
+            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 7, height: 7)
+            Text(name).foregroundStyle(.secondary)
+            Text(power)
+        }
+        .lineLimit(1)
+        .fixedSize()
         .accessibilityElement(children: .combine)
     }
 
@@ -496,6 +512,13 @@ struct PopoverView: View {
             HStack {
                 if vs.daemonConnected && (model.gpuCapEnabled || model.fanHoldEnabled) {
                     Button("Reset to Auto") { model.resetToAuto() }.controlSize(.small)
+                }
+                if let onOpenWindow {
+                    Button("Open in window", action: onOpenWindow)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .help("Keep this open in a window you can move.")
                 }
                 Spacer()
                 Button("Quit Anemokey") { NSApp.terminate(nil) }
