@@ -334,7 +334,7 @@ final class TelemetryEngine: @unchecked Sendable {
         guard popoverVisible else { return }
         defer { appsTick += 1 }
         guard appsTick % 2 == 0, let all = appSampler.sample() else { return }
-        apps.busiest = busiest(all, 4)
+        apps.busiest = busiest(all, 4).map { var app = $0; app.command = AppUsageSampler.command(of: app.pid); return app }
         apps.topWriter = all.max { $0.writeRate < $1.writeRate }.flatMap { $0.writeRate >= 1e6 ? $0 : nil }
     }
 
@@ -354,13 +354,13 @@ final class TelemetryEngine: @unchecked Sendable {
         if gpuContextPending {
             gpuContextPending = false
             let list = popoverVisible ? apps.busiest : busiest(appSampler.sample() ?? [], 3)
-            let top = list.prefix(3).map { "\($0.name):\(String(format: "%.1f", $0.cpuPct))%" }.joined(separator: ",")
+            let top = list.prefix(3).map { "\($0.name):\(String(format: "%.1f", $0.cpuPct))%/\($0.gpuPct.map { String(format: "%.0f%%", $0) } ?? "na")" }.joined(separator: ",")
             let text = { (v: Double?) in v.map { String(format: "%.1f", $0) } ?? "na" }
             logger.log(.info, src: "app",
                        "gpu_limit_context target_w=\(text(target)) ceiling_w=\(text(Double(sample.gpu_cap_mw) / 1000)) "
                        + "avg10s_w=\(text(gpuWatch.average)) now_w=\(text(measured(sample.gpu_power_w))) exceeded=\(exceeded ? 1 : 0) "
                        + "gpu_pct=\(text(measured(sample.gpu_usage_pct))) peak_c=\(text(measured(sample.die_peak_temp_c))) "
-                       + "thermal=\(sample.thermal_level) low_power=\(lowPowerMode ? 1 : 0) top_cpu=\(top.isEmpty ? "na" : top)")
+                       + "thermal=\(sample.thermal_level) low_power=\(lowPowerMode ? 1 : 0) top_apps_cpu_gpu=\(top.isEmpty ? "na" : top)")
         }
         let now = EventLogger.nowMonotonicNs()
         if (overridden && !gpuWasOverridden) || (exceeded && !gpuWasExceeded),
@@ -375,7 +375,7 @@ final class TelemetryEngine: @unchecked Sendable {
     }
 
     private func busiest(_ all: [AppUse], _ count: Int) -> [AppUse] {
-        Array(all.sorted { ($0.cpuPct, $0.name) > ($1.cpuPct, $1.name) }.prefix(count))
+        Array(all.sorted { ($0.cpuPct + ($0.gpuPct ?? 0), $0.name) > ($1.cpuPct + ($1.gpuPct ?? 0), $1.name) }.prefix(count))
     }
 
     /* Every 2 s while the popover shows a live write speed, every 60 s otherwise. */
@@ -1425,8 +1425,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let windowItem = NSMenuItem()
         windowItem.submenu = windowMenu
+        /* Likewise Command-C, for the selectable process IDs. */
+        let editMenu = NSMenu()
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        let editItem = NSMenuItem()
+        editItem.submenu = editMenu
         NSApp.mainMenu = NSMenu()
         NSApp.mainMenu?.addItem(windowItem)
+        NSApp.mainMenu?.addItem(editItem)
 
         /* Install a caught no-op handler (not SIG_IGN) so execve() resets SIGTERM/SIGINT
            to SIG_DFL in child auth helpers (/usr/bin/script, osascript) while GCD signal

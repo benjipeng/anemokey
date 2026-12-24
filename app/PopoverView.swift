@@ -12,9 +12,11 @@ enum Ink {
     static let caches = adaptive(0xD9B310, 0xD0AC1F)
     static let screen = adaptive(0xE0559A, 0xE0609F)
     static let ssd = adaptive(0x7A5AF0, 0x9B82FF)
-    static let rest = adaptive(0xDADDE1, 0x4A4E54)
+    static let rest = adaptive(0xDADDE1, 0x7A8087)
     static let warning = adaptive(0xC2410C, 0xFF9F2E)
     static let lowPower = adaptive(0x9A6A00, 0xFFD60A)
+    static let warningOnGlass = adaptive(0x701E00, 0xFFCB85)
+    static let lowPowerOnGlass = adaptive(0x6B4900, 0xFFD60A)
 
     /* The menu bar stays pastel and quiet; the popover above is where colour is loud. */
     static let loadLowNS = adaptiveNS(0x86C79C, 0xA2D9B4)
@@ -51,6 +53,7 @@ private enum Format {
 
     static func bytes(_ v: UInt64) -> String {
         let gb = Double(v) / 1e9
+        if gb < 0.1 { return String(format: "%.0f MB", gb * 1000) }
         if gb >= 1000 { return String(format: "%.1f TB", gb / 1000) }
         return String(format: gb < 10 ? "%.1f GB" : "%.0f GB", gb)
     }
@@ -78,34 +81,45 @@ private enum Format {
     }
 }
 
-/* Stacked power over the last 90 seconds. Stable loads sit at the bottom so movement in the CPU
-   and GPU is not shaken by what is underneath. Seconds without a total are left empty. */
+/* Power over the last 90 seconds. The height of a bar is the total on a log scale, so 4 W at idle
+   and a 200 W burst are both readable. Inside a bar the colours split that height by plain share:
+   stacking the parts on a log scale would make whatever sits at the bottom look largest. Stable
+   loads sit at the bottom so movement in the CPU and GPU is not shaken by what is underneath.
+   Seconds without a total are left empty. */
 private struct PowerChart: View {
     let history: [HistorySample]
     @Binding var secondsAgo: Int?
 
     private static let slots = MonitorModel.maxHistoryCount
+    private static let floorW = 2.0
 
-    static func ceiling(_ history: [HistorySample]) -> Double {
-        let peak = history.compactMap(\.totalW).max() ?? 0
-        return max(40, (peak * 1.08 / 20).rounded(.up) * 20)
+    /* The range stays put unless a burst goes past it, so a height means the same all the time. */
+    static func fraction(_ watts: Double, top: Double) -> CGFloat {
+        CGFloat(max(0, log(watts / floorW) / log(top / floorW)))
     }
 
     var body: some View {
-        let top = Self.ceiling(history)
+        let top = max(200, history.compactMap(\.totalW).max() ?? 0)
         Canvas { ctx, size in
             let step = size.width / CGFloat(Self.slots)
             let first = Self.slots - history.count
-            let scale = size.height / CGFloat(top)
+
+            for mark in [10.0, 100] {
+                let y = size.height * (1 - Self.fraction(mark, top: top))
+                ctx.fill(Path(CGRect(x: 0, y: y, width: size.width, height: 0.5)), with: .color(.primary.opacity(0.15)))
+            }
 
             for (i, s) in history.enumerated() {
-                guard let rest = s.restW else { continue }
+                guard let rest = s.restW, let total = s.totalW, total > 0 else { continue }
+                let parts = [(rest, Ink.rest), (s.ssdW ?? 0, Ink.ssd), (s.screenW ?? 0, Ink.screen),
+                             (s.cachesW ?? 0, Ink.caches), (s.memoryW ?? 0, Ink.memory),
+                             (s.gpuW ?? 0, Ink.gpu), (s.cpuW ?? 0, Ink.cpu)]
+                /* Estimates can add up to more than the total. They still share its height. */
+                let scale = max(1, size.height * Self.fraction(total, top: top)) / CGFloat(parts.reduce(0) { $0 + $1.0 })
                 let x = CGFloat(first + i) * step
                 let faded = secondsAgo != nil && secondsAgo != history.count - 1 - i
                 var y = size.height
-                for (watts, color) in [(rest, Ink.rest), (s.ssdW ?? 0, Ink.ssd), (s.screenW ?? 0, Ink.screen),
-                                       (s.cachesW ?? 0, Ink.caches), (s.memoryW ?? 0, Ink.memory),
-                                       (s.gpuW ?? 0, Ink.gpu), (s.cpuW ?? 0, Ink.cpu)] {
+                for (watts, color) in parts {
                     let h = CGFloat(watts) * scale
                     guard h > 0.25 else { continue }
                     /* A sliver of background between layers keeps neighbours distinct without colour. */
@@ -117,9 +131,15 @@ private struct PowerChart: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            Text("\(Int(top)) W")
-                .font(.system(size: 9))
-                .foregroundStyle(.secondary)
+            GeometryReader { geo in
+                ForEach([10, 100], id: \.self) { mark in
+                    Text("\(mark) W")
+                        .font(.system(size: 9))
+                        .quiet()
+                        .frame(width: 40, alignment: .trailing)
+                        .position(x: geo.size.width - 20, y: geo.size.height * (1 - Self.fraction(Double(mark), top: top)) - 6)
+                }
+            }
         }
         .overlay(alignment: .bottom) { Ink.hairline.frame(height: 1) }
         .overlay {
@@ -133,6 +153,7 @@ private struct PowerChart: View {
             }
         }
         .frame(height: 56)
+        .help("Height is total power on a log scale. Colours show each part's share of it.")
         .accessibilityElement()
         .accessibilityLabel("Power over the last 90 seconds")
         .accessibilityValue(Format.watts(history.last?.totalW))
@@ -176,13 +197,13 @@ private struct SSDSection: View {
             }
             .font(.system(size: 10))
             .monospacedDigit()
-            .foregroundStyle(.secondary)
+            .quiet()
         }
     }
 
     private func figure(_ label: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(label).font(.system(size: 11)).quiet()
             Text(value).font(.system(size: 16, weight: .medium)).monospacedDigit()
         }
         .lineLimit(1)
@@ -252,14 +273,30 @@ private struct SSDSection: View {
     }
 }
 
+/* Supporting text: the system's secondary colour, or a stronger one on glass. */
+private struct Quiet: ViewModifier {
+    @Environment(\.onGlass) private var onGlass
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content.foregroundStyle(onGlass ? AnyShapeStyle(Color.primary.opacity(scheme == .dark ? 0.94 : 0.88))
+                                        : AnyShapeStyle(.secondary))
+    }
+}
+
+private extension View {
+    func quiet() -> some View { modifier(Quiet()) }
+}
+
 private struct Notice: View {
     let text: String
+    @Environment(\.onGlass) private var onGlass
     init(_ text: String) { self.text = text }
 
     var body: some View {
         Label(text, systemImage: "exclamationmark.triangle.fill")
             .font(.system(size: 10))
-            .foregroundStyle(Ink.warning)
+            .foregroundStyle(onGlass ? Ink.warningOnGlass : Ink.warning)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -268,6 +305,8 @@ struct PopoverView: View {
     @ObservedObject var model: MonitorModel
     var onOpenWindow: (() -> Void)?   // nil when this already is the window
     @State private var secondsAgo: Int?
+    @State private var heldApps: [AppUse]?
+    @Environment(\.onGlass) private var onGlass
 
     var body: some View {
         let vs = model.viewState
@@ -305,27 +344,26 @@ struct PopoverView: View {
             HStack(alignment: .lastTextBaseline, spacing: 4) {
                 Text(total.map { String(format: "%.0f", $0) } ?? Format.missing)
                     .font(.system(size: 32, weight: .medium))
-                    .foregroundStyle(vs.lowPowerMode && past == nil ? Ink.lowPower : .primary)
-                Text("watts").font(.system(size: 12)).foregroundStyle(.secondary)
+                    .foregroundStyle(vs.lowPowerMode && past == nil ? (onGlass ? Ink.lowPowerOnGlass : Ink.lowPower) : .primary)
+                Text("watts").font(.system(size: 12)).quiet()
                 Spacer()
                 if past != nil {
                     Text(secondsAgo == 0 ? "Now" : "\(secondsAgo ?? 0) s ago")
-                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                        .font(.system(size: 11)).monospacedDigit().quiet()
                 } else {
-                    Grid(alignment: .trailing, horizontalSpacing: 7, verticalSpacing: 1) {
-                        GridRow {
-                            Text("Hottest point").foregroundStyle(.secondary)
-                            Text(Format.degrees(vs.diePeakTempC))
-                        }
-                        GridRow {
-                            Text("Palm rest").foregroundStyle(.secondary)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text("Hottest").quiet()
+                            Text(Format.degrees(vs.diePeakTempC)).padding(.trailing, 4)
+                            Text("Palm rest").quiet()
                             Text(Format.degrees(vs.palmTempC))
                         }
-                        GridRow {
-                            Text("Fans, rpm").foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            Text("Fans").quiet()
                             Text(fanSpeeds(vs))
                         }
                     }
+                    .lineLimit(1)
                     .font(.system(size: 11)).monospacedDigit()
                 }
             }
@@ -334,7 +372,7 @@ struct PopoverView: View {
             }
             if vs.lowPowerMode {
                 Text("Low Power Mode is on, so readings run lower.")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .font(.system(size: 10)).quiet()
             }
             if vs.thermalLevel > 0 {
                 Notice(vs.thermalLevel == 1 ? "macOS reports mild heat pressure." : "macOS is slowing this Mac to cool it down.")
@@ -375,40 +413,66 @@ struct PopoverView: View {
         .monospacedDigit()
     }
 
-    /* Always four rows, so the popover does not change height as the list fills in. */
-    private func appList(_ apps: [AppUse]) -> some View {
-        VStack(spacing: 2) {
-            appRow("Busiest apps", cpu: "CPU", memory: "Memory")
+    /* Always four rows, so the popover does not change height as the list fills in. The list holds
+       still under the pointer, because a row that moves away cannot be selected and copied. */
+    private func appList(_ live: [AppUse]) -> some View {
+        let apps = heldApps ?? live
+        return VStack(spacing: 2) {
+            appColumns(cpu: "CPU", gpu: "GPU", memory: "Memory") { Text("Busiest apps") }
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            ForEach(0..<4, id: \.self) { i in
-                if i < apps.count {
-                    appRow(apps[i].name, cpu: String(format: "%.1f%%", apps[i].cpuPct), memory: Format.bytes(apps[i].memoryBytes))
-                } else {
-                    appRow(apps.isEmpty && i == 0 ? "Measuring…" : " ", cpu: "", memory: "")
-                        .foregroundStyle(.secondary)
-                }
+                .quiet()
+            ForEach(apps, id: \.name) { appRow($0) }
+            ForEach(min(apps.count, 4)..<4, id: \.self) { i in
+                Text(apps.isEmpty && i == 0 ? "Measuring…" : " ")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .quiet()
             }
         }
         .font(.system(size: 12))
         .monospacedDigit()
-        .help("Your own apps, with helper processes added together. CPU is a share of the whole Mac.")
+        .onHover { heldApps = $0 && !live.isEmpty ? live : nil }
     }
 
-    private func appRow(_ name: String, cpu: String, memory: String) -> some View {
-        HStack(spacing: 0) {
-            Text(name).truncationMode(.middle)
-            Spacer(minLength: 8)
-            Text(cpu).frame(width: 50, alignment: .trailing)
-            Text(memory).frame(width: 54, alignment: .trailing)
+    private func appRow(_ app: AppUse) -> some View {
+        appColumns(cpu: String(format: "%.1f%%", app.cpuPct), gpu: Format.percent(app.gpuPct),
+                   memory: Format.bytes(app.memoryBytes)) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(app.name).truncationMode(.middle)
+                Text(verbatim: "\(app.pid)")
+                    .font(.system(size: 10))
+                    .quiet()
+                    .textSelection(.enabled)
+                    .layoutPriority(1)
+                    .accessibilityLabel("Process ID \(app.pid)")
+            }
+        }
+        .help(appDetail(app))
+    }
+
+    private func appDetail(_ app: AppUse) -> String {
+        var lines = [app.command ?? "Process \(app.pid)"]
+        if app.processCount > 1 {
+            lines.append("\(app.processCount) processes added together. \(app.pid) is the main or busiest one.")
+        }
+        return (lines + ["CPU and GPU are shares of the whole Mac."]).joined(separator: "\n\n")
+    }
+
+    private func appColumns(cpu: String, gpu: String, memory: String, @ViewBuilder name: () -> some View) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            name()
+            Spacer(minLength: 6)
+            Text(cpu).frame(width: 40, alignment: .trailing)
+            Text(gpu).frame(width: 38, alignment: .trailing)
+            Text(memory).frame(width: 52, alignment: .trailing)
         }
         .lineLimit(1)
-        .accessibilityElement(children: .combine)
     }
 
     private func fanSpeeds(_ vs: TelemetryViewState) -> String {
-        let speeds = [vs.fan0Rpm, vs.fan1Rpm].compactMap { $0 }.map { Int($0.rounded()).formatted() }
-        return speeds.isEmpty ? Format.missing : speeds.joined(separator: " / ")
+        let speeds = [vs.fan0Rpm, vs.fan1Rpm].compactMap { $0 }.map { Int($0.rounded()) }
+        if speeds.isEmpty { return Format.missing }
+        if speeds.allSatisfy({ $0 == 0 }) { return "off" }
+        return speeds.map { $0.formatted() }.joined(separator: " / ") + " rpm"
     }
 
     private func row(_ color: Color, _ name: String, load: String?, temp: String?, power: String, live: Bool) -> some View {
@@ -422,7 +486,7 @@ struct PopoverView: View {
                 /* Memory has no temperature sensor; its load figures use that column too. */
                 if let temp { Text(temp).frame(width: 38, alignment: .trailing) }
             }
-            .foregroundStyle(.secondary)
+            .quiet()
             .opacity(live ? 1 : 0.4)   // only watts are kept in the history
             Text(power).frame(width: 48, alignment: .trailing)
         }
@@ -434,7 +498,7 @@ struct PopoverView: View {
     private func small(_ color: Color, _ name: String, _ power: String) -> some View {
         HStack(spacing: 4) {
             RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 7, height: 7)
-            Text(name).foregroundStyle(.secondary)
+            Text(name).quiet()
             Text(power)
         }
         .lineLimit(1)
@@ -446,57 +510,75 @@ struct PopoverView: View {
     private func controls(_ vs: TelemetryViewState) -> some View {
         if vs.daemonConnected {
             VStack(alignment: .leading, spacing: 7) {
-                controlLabel("GPU limit", detail: model.gpuCapEnabled ? "\(Int(model.gpuSliderWatts.rounded())) W" : nil)
-                Picker("GPU limit", selection: Binding(get: { model.gpuChoice }, set: { model.chooseGpu($0) })) {
-                    ForEach(kPresets) { Text($0.title).tag($0.id) }
-                    Text("Custom").tag(MonitorModel.customGpuChoice)
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .labelsHidden()
-                .padding(.top, -3)
-                if model.gpuChoice == MonitorModel.customGpuChoice {
-                    Slider(value: $model.gpuSliderWatts, in: 5...95) { editing in
-                        model.isEditingGpuSlider = editing
-                        if !editing { model.commitControls() }
+                /* Each control is one line: choices, or once a value of your own is set, its slider. */
+                HStack(spacing: 8) {
+                    Text("GPU limit").fixedSize()
+                    if model.gpuChoice == MonitorModel.customGpuChoice {
+                        Slider(value: $model.gpuSliderWatts, in: 5...95) { editing in
+                            model.isEditingGpuSlider = editing
+                            if !editing { model.commitControls() }
+                        }
+                        .controlSize(.small)
+                        .accessibilityLabel("GPU limit in watts")
+                        sliderValue("\(Int(model.gpuSliderWatts.rounded())) W", width: 34)
+                        Button("Auto") { model.chooseGpu("auto") }
+                            .controlSize(.small)
+                            .help("Remove the limit.")
+                    } else {
+                        Picker("GPU limit", selection: Binding(get: { model.gpuChoice }, set: { model.chooseGpu($0) })) {
+                            ForEach(kPresets) { p in Text(p.gpuWatts.map { "\($0)" } ?? p.title).tag(p.id) }
+                            Text("Custom").tag(MonitorModel.customGpuChoice)
+                        }
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .frame(width: 204)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .help("Average GPU power in watts.")
                     }
-                    .controlSize(.small)
-                    .accessibilityLabel("GPU limit in watts")
                 }
+                .lineLimit(1)
+                .frame(height: 20)   // the same height either way, so switching moves nothing
                 if let average = vs.gpuOverLimitAverageW {
                     Notice("Limit not holding: the GPU has averaged \(Int(average.rounded())) W for 10 seconds.")
                 }
 
-                HStack(spacing: 10) {
-                    controlLabel("Fans", detail: model.fanHoldEnabled ? "\(model.roundedFanTargetRpm.formatted()) rpm" : nil)
-                    Picker("Fans", selection: Binding(get: { model.fanHoldEnabled }, set: { model.chooseFanManual($0) })) {
-                        Text("Auto").tag(false)
-                        Text("Manual").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .labelsHidden()
-                    .fixedSize()
-                    .disabled(!vs.hasValidFanRange)
-                }
-                if model.fanHoldEnabled && vs.hasValidFanRange {
-                    Slider(value: $model.fanSliderRpm, in: vs.fanMinRpm...vs.fanMaxRpm) { editing in
-                        model.isEditingFanSlider = editing
-                        if !editing {
-                            model.fanSliderRpm = Double(model.roundedFanTargetRpm)
-                            model.commitControls()
+                HStack(spacing: 8) {
+                    Text("Fans")
+                    if model.fanHoldEnabled && vs.hasValidFanRange {
+                        Slider(value: $model.fanSliderRpm, in: vs.fanMinRpm...vs.fanMaxRpm) { editing in
+                            model.isEditingFanSlider = editing
+                            if !editing {
+                                model.fanSliderRpm = Double(model.roundedFanTargetRpm)
+                                model.commitControls()
+                            }
                         }
-                    }
-                    .controlSize(.small)
-                    .accessibilityLabel("Fan speed in rpm")
-                    if vs.thermalOverride {
-                        Notice("The chip is hot, so macOS has the fans. Your speed returns once macOS wants less.")
+                        .controlSize(.small)
+                        .accessibilityLabel("Fan speed in rpm")
+                        .help("If the chip runs hot and macOS wants more, it takes over.")
+                        sliderValue("\(model.roundedFanTargetRpm.formatted()) rpm", width: 60)
+                        Button("Auto") { model.chooseFanManual(false) }
+                            .controlSize(.small)
+                            .help("Give the fans back to macOS.")
                     } else {
-                        Text("If the chip runs hot and macOS wants more, it takes over.")
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Picker("Fans", selection: Binding(get: { model.fanHoldEnabled }, set: { model.chooseFanManual($0) })) {
+                            Text("Auto").tag(false)
+                            Text("Manual").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .fixedSize()
+                        .disabled(!vs.hasValidFanRange)
                     }
+                }
+                .frame(height: 20)
+                if model.fanHoldEnabled && vs.thermalOverride {
+                    Notice("The chip is hot, so macOS has the fans. Your speed returns once macOS wants less.")
                 }
             }
+            .font(.system(size: 12))
         } else if !vs.daemonBusy {
             Button(model.isUnlocking ? "Waiting for Touch ID or password…" : "Unlock fan and GPU controls") {
                 model.requestSessionUnlock()
@@ -507,13 +589,8 @@ struct PopoverView: View {
         }
     }
 
-    private func controlLabel(_ title: String, detail: String?) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            if let detail { Text(detail).monospacedDigit().foregroundStyle(.secondary) }
-        }
-        .font(.system(size: 12))
+    private func sliderValue(_ text: String, width: CGFloat) -> some View {
+        Text(text).monospacedDigit().quiet().fixedSize().frame(width: width, alignment: .trailing)
     }
 
     private func footer(_ vs: TelemetryViewState) -> some View {
@@ -527,14 +604,14 @@ struct PopoverView: View {
                     Button("Open in window", action: onOpenWindow)
                         .buttonStyle(.plain)
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .quiet()
                         .help("Keep this open in a window you can move.")
                 }
                 Spacer()
                 Button("Quit Anemokey") { NSApp.terminate(nil) }
                     .buttonStyle(.plain)
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .quiet()
             }
         }
     }

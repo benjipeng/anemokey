@@ -113,6 +113,15 @@ struct AppLogicTests {
         g.add(watts: 40, targetW: nil)
         expect(g.average == nil, "removing the limit clears it")
 
+        expect(AppUsageSampler.displayName(path: "/Applications/A.app/Contents/Helpers/B.app/Contents/MacOS/B") == "A",
+               "a helper counts as the app that contains it")
+        expect(AppUsageSampler.displayName(path: "/Users/x/.local/share/claude/versions/2.1.354") == "claude",
+               "a tool named after its version takes its folder's name")
+        expect(GpuTimeSampler.pid(creator: "pid 412, WindowServer") == 412 && GpuTimeSampler.pid(creator: "?") == nil,
+               "the owner of a GPU connection is read from its label")
+        let args = [UInt8]([3, 0, 0, 0]) + Array("/bin/py\0\0\0py\0-m\0train\0SECRET=1\0".utf8)
+        expect(AppUsageSampler.command(procargs: args[...]) == "py -m train", "a command line stops before the environment")
+
         print(failures == 0 ? "All app logic tests passed." : "\(failures) failed.")
         exit(failures == 0 ? 0 : 1)
     }

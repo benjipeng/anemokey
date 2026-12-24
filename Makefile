@@ -58,7 +58,7 @@ $(APP_BIN): $(APP_SWIFT_SRCS) app/Anemokey-Bridging-Header.h app/Info.plist app/
 	codesign --force --sign - build/Anemokey.app
 	touch build/Anemokey.app
 
-build/app-logic-tests: app/SSDTracker.swift app/GpuLimitWatch.swift tests/AppLogicTests.swift
+build/app-logic-tests: app/SSDTracker.swift app/GpuLimitWatch.swift app/AppUsage.swift tests/AppLogicTests.swift
 	mkdir -p build
 	$(SWIFTC) -parse-as-library $^ -o $@
 
